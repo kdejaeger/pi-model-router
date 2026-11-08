@@ -1,29 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { AutocompleteItem } from '@earendil-works/pi-tui';
-import type { RouterConfig, RouterPinByProfile, RoutingDecision } from './types';
+import type { RouterCommandActions, RouterProviderState } from './types';
 import { profileNames, ROUTER_PIN_VALUES, resolveModelFromRef, isPinValue } from './config';
 import { formatPinSummary } from './ui';
 
-export const registerCommands = (
-  pi: ExtensionAPI,
-  state: {
-    readonly currentConfig: RouterConfig;
-    routerEnabled: boolean;
-    selectedProfile: string | undefined;
-    readonly pinnedTierByProfile: RouterPinByProfile;
-    readonly lastDecision: RoutingDecision | undefined;
-    lastNonRouterModel: string | undefined;
-    debugEnabled: boolean;
-    readonly lastConfigWarnings: string[];
-  },
-  actions: {
-    persistState: () => void;
-    updateStatus: (ctx: ExtensionContext) => void;
-    reloadConfig: (ctx?: ExtensionContext, options?: { preserveDebug?: boolean }) => void;
-    ensureValidActiveRouterProfile: (ctx: ExtensionContext) => Promise<void>;
-    switchToRouterProfile: (profileName: string, ctx: ExtensionContext, strict?: boolean) => Promise<boolean>;
-  },
-) => {
+export const registerCommands = (pi: ExtensionAPI, state: RouterProviderState, actions: RouterCommandActions) => {
   const SUBCOMMAND_DETAILS = [
     { name: 'status', desc: 'Show current router status' },
     { name: 'profile', desc: 'Switch to a different router profile' },
@@ -211,7 +192,6 @@ export const registerCommands = (
     }
     state.routerEnabled = false;
     actions.persistState();
-    pi.setThinkingLevel('off');
     actions.updateStatus(ctx);
     ctx.ui.notify(`Router disabled. Restored ${state.lastNonRouterModel}`, 'info');
   };

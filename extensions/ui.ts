@@ -1,12 +1,7 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { RoutingDecision, RouterPinByProfile } from './types';
 
-const getDecisionFlags = (decision: RoutingDecision): string[] => {
-  const flags: string[] = [];
-  if (decision.isFallback) flags.push('fallback');
-  if (decision.isContextTriggered) flags.push('context');
-  return flags;
-};
+const formatDecisionFlags = (decision: RoutingDecision): string => (decision.isFallback ? ' [fallback]' : '');
 
 export const formatDecision = (d: RoutingDecision): string => {
   return `[${new Date(d.timestamp).toLocaleTimeString()}] ${d.tier} -> ${d.targetProvider}/${d.targetModelId} (${d.thinking}) - ${d.reasoning}`;
@@ -47,9 +42,8 @@ export const updateStatus = (
 
     if (matchesProfile && matchesPin && lastDecision) {
       const pinnedStar = activePin && lastDecision.tier === activePin ? ' *' : '';
-      const flags = getDecisionFlags(lastDecision);
-      const flagsStr = flags.length > 0 ? ` [${flags.join(',')}]` : '';
-      detail = `${pinLabel} ${lastDecision.tier}${pinnedStar}${flagsStr} -> ${lastDecision.targetProvider}/${lastDecision.targetModelId}`;
+      const flags = formatDecisionFlags(lastDecision);
+      detail = `${pinLabel} ${lastDecision.tier}${pinnedStar}${flags} -> ${lastDecision.targetProvider}/${lastDecision.targetModelId}`;
     } else {
       detail = `${pinLabel} waiting`;
     }

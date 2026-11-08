@@ -1,15 +1,14 @@
-import type { Context, Message, ProviderHeaders, SimpleStreamOptions } from '@earendil-works/pi-ai';
+import type { Context, Message, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { RouterConfig, RouterProfile, RouterTier, RoutingDecision } from './types';
 import {
   createOpenRouterOnPayload,
-  dispatchStream,
   OPENROUTER_ATTR_HEADERS,
   parseCanonicalModelRef,
   resolveModelFromRef,
   resolveOpenCodeAttrHeaders,
 } from './config';
-import { createRetryAfterCapture, isModelSuspended, isRateLimitError, suspendModel, supportsRetryAfterCapture } from './failover';
+import { isModelSuspended, isRateLimitError, suspendModel } from './failover';
 
 export const extractTextFromContent = (content: string | Message['content']): string => {
   if (typeof content === 'string') {
@@ -129,7 +128,7 @@ export const shouldRunClassifier = (
   lastMsgWasTool: boolean,
   toolResultsCount: number,
   debugEnabled?: boolean,
-  lastExtensionContext?: ExtensionContext,
+  extCtx?: ExtensionContext,
 ): boolean => {
   if (!lastMsgWasTool) return true;
 
@@ -148,8 +147,8 @@ export const shouldRunClassifier = (
     triggers.push(`interval(%${confInterval})`);
   }
 
-  if (debugEnabled && lastExtensionContext && triggers.length > 0) {
-    lastExtensionContext.ui.notify(`Running router classifier — ${triggers.join(', ')} (cont:${toolResultsCount}) ...`, 'info');
+  if (debugEnabled && extCtx && triggers.length > 0) {
+    extCtx.ui.notify(`Running router classifier — ${triggers.join(', ')} (cont:${toolResultsCount}) ...`, 'info');
   }
   return triggers.length > 0;
 };
@@ -259,52 +258,40 @@ export const runClassifier = async (
     }
     if (isModelSuspended(modelCooldowns, classifierModelRef)) {
       extCtx?.ui.notify(
-        `[router] Classifier model "${classifierModelRef}" is temporarily suspended after a rate limit.`,
+        `[router] Classifier model "${classifierModelRef}" is temporarily suspended after a recent failure.`,
         'warning',
       );
       continue;
     }
 
-    const auth = await modelRegistry.getApiKeyAndHeaders(model);
-    if (!auth.ok) {
-      const reason = `Auth failed for model: ${classifierModelRef}: ${auth.error}`;
-      extCtx?.ui.notify(`[router] ${reason}`, 'warning');
+    if (!modelRegistry.hasConfiguredAuth(model)) {
+      extCtx?.ui.notify(`[router] Classifier model "${classifierModelRef}" has no configured credentials, skipping.`, 'warning');
       continue;
     }
 
     const { provider: classifierProvider } = parseCanonicalModelRef(classifierModelRef);
+    const isOpenRouter = classifierProvider === 'openrouter';
+    const isOpenCode = classifierProvider === 'opencode' || classifierProvider === 'opencode-go';
 
-    const effectiveClassifierHeaders: ProviderHeaders = {
-      ...model.headers,
-      ...(classifierProvider === 'openrouter' ? OPENROUTER_ATTR_HEADERS : {}),
-      ...resolveOpenCodeAttrHeaders(classifierProvider, extCtx?.sessionManager?.getSessionId()),
-      ...auth.headers,
-    };
-
+    // The registry resolves auth, baseUrl and provider/model headers per request, so the
+    // router only contributes attribution headers and the OpenRouter session id.
     const classifierOptions: SimpleStreamOptions = {
-      apiKey: auth.apiKey,
-      headers: effectiveClassifierHeaders,
+      ...(isOpenRouter
+        ? { headers: OPENROUTER_ATTR_HEADERS }
+        : isOpenCode
+          ? { headers: resolveOpenCodeAttrHeaders(extCtx?.sessionManager?.getSessionId()) }
+          : {}),
       ...(thinking && thinking !== 'off' ? { reasoning: thinking } : {}),
+      sessionId: extCtx?.sessionManager?.getSessionId(),
     };
 
-    if (classifierProvider === 'openrouter') {
+    if (isOpenRouter) {
       const onPayload = createOpenRouterOnPayload(extCtx?.sessionManager);
       if (onPayload) classifierOptions.onPayload = onPayload;
     }
 
-    // Observe raw 429 responses so the provider's retry-after header can drive the cooldown.
-    const retryAfterCapture = supportsRetryAfterCapture(model.api) ? createRetryAfterCapture(classifierOptions.fetch) : undefined;
-    const attemptOptions: SimpleStreamOptions = retryAfterCapture
-      ? { ...classifierOptions, fetch: retryAfterCapture.fetch }
-      : classifierOptions;
-
-    // Apply credential-specific baseUrl override if resolved by getApiKeyAndHeaders
-    // (e.g. GitHub Copilot business/enterprise tenant endpoints) to avoid 421 Misdirected Request.
-    const authBaseUrl = (auth as { baseUrl?: string }).baseUrl;
-    const requestModel = authBaseUrl ? { ...model, baseUrl: authBaseUrl } : model;
-
     try {
-      const stream = dispatchStream(requestModel, classifierContext, attemptOptions, modelRegistry);
+      const stream = modelRegistry.streamSimple(model, classifierContext, classifierOptions);
       let fullText = '';
       for await (const event of stream) {
         if (event.type === 'error') throw new Error(event.error?.errorMessage ?? 'Unknown classifier error');
@@ -323,9 +310,10 @@ export const runClassifier = async (
         extCtx.ui.notify('[router] Classifier gave an unparseable response.', 'warning');
       }
     } catch (err) {
-      if (isRateLimitError(err)) {
-        suspendModel(modelCooldowns, classifierModelRef, err, { retryAfterMs: retryAfterCapture?.getRetryAfterMs() });
-      } else {
+      // Bench every classified failure, not just 429s: a 5xx or auth failure must not be
+      // retried on every classifier trigger. Unknown/overflow errors justify no cooldown.
+      suspendModel(modelCooldowns, classifierModelRef, err);
+      if (!isRateLimitError(err)) {
         extCtx?.ui.notify(`[router] Model ${classifierModelRef} failed: ${err}`, 'warning');
       }
     }

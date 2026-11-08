@@ -1,74 +1,68 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createPendingCompaction } from '../extensions/compaction.ts';
+import {
+  findUnknownThresholdOverrides,
+  resolveContextThresholdPercent,
+  shouldCompactSession,
+  shouldProactivelyCompact,
+} from '../extensions/compaction.ts';
+import type { RouterConfig } from '../extensions/types.ts';
 
-test('pending context compaction waits for completion and is consumed once', async () => {
-  const controller = createPendingCompaction();
-  let complete: (() => void) | undefined;
-  let compactCalls = 0;
-  const activeContext = {
-    isIdle: () => false,
-    compact: (options: { onComplete?: () => void; onError?: (error: Error) => void }) => {
-      compactCalls++;
-      complete = options.onComplete;
-    },
-  };
+const config = (overrides: Partial<RouterConfig> = {}): RouterConfig => ({ profiles: {}, ...overrides });
 
-  assert.equal(controller.request(activeContext), true);
-  // Already pending: not newly scheduled.
-  assert.equal(controller.request(activeContext), false);
-  const flush = controller.run(activeContext);
-  assert.equal(compactCalls, 1);
-  assert.equal(complete !== undefined, true);
-  complete!();
-  assert.equal(await flush, true);
-  assert.equal(await controller.run(activeContext), false);
-  assert.equal(compactCalls, 1);
+test('the threshold is a percentage of the routed model window', () => {
+  assert.equal(resolveContextThresholdPercent(config()), 90);
+  assert.equal(resolveContextThresholdPercent(config({ defaultContextThresholdPercent: 75 })), 75);
+  assert.equal(
+    resolveContextThresholdPercent(
+      config({ defaultContextThresholdPercent: 90, contextThresholdPercentOverrides: { 'a/deep': 40 } }),
+      'a/deep',
+    ),
+    40,
+  );
 });
 
-test('idle contexts do not schedule compaction', async () => {
-  const controller = createPendingCompaction();
-  const idleContext = {
-    isIdle: () => true,
-    compact: () => {
-      throw new Error('should not compact an idle routing request');
-    },
-  };
-
-  assert.equal(controller.request(idleContext), false);
-  assert.equal(await controller.run(idleContext), false);
+test('per-model overrides win over the default, and unknown models use the default', () => {
+  const cfg = config({ defaultContextThresholdPercent: 80, contextThresholdPercentOverrides: { 'a/deep': 40 } });
+  assert.equal(resolveContextThresholdPercent(cfg, 'a/deep'), 40);
+  assert.equal(resolveContextThresholdPercent(cfg, 'b/other'), 80);
+  assert.equal(resolveContextThresholdPercent(cfg, undefined), 80);
 });
 
-test('failed compactions settle once regardless of notifier behavior', async () => {
-  const controller = createPendingCompaction();
-  let compactCalls = 0;
-  const activeContext = {
-    isIdle: () => false,
-    compact: (options: { onComplete?: () => void; onError?: (error: Error) => void }) => {
-      compactCalls++;
-      options.onError?.(new Error('compaction failed'));
-    },
-  };
-  const throwingNotifier = () => {
-    throw new Error('notifier crashed');
-  };
-
-  assert.equal(controller.request(activeContext), true);
-  assert.equal(await controller.run(activeContext, throwingNotifier), true);
-  assert.equal(compactCalls, 1);
-  assert.equal(await controller.run(activeContext), false);
+test('compaction triggers at or above the threshold and never without usage', () => {
+  const cfg = config({ defaultContextThresholdPercent: 90 });
+  assert.equal(shouldProactivelyCompact(undefined, cfg), false);
+  assert.equal(shouldProactivelyCompact({ percent: null }, cfg), false);
+  assert.equal(shouldProactivelyCompact({ percent: 89 }, cfg), false);
+  assert.equal(shouldProactivelyCompact({ percent: 90 }, cfg), true);
+  assert.equal(shouldProactivelyCompact({ percent: 99 }, cfg), true);
+  assert.equal(
+    shouldProactivelyCompact({ percent: 45 }, config({ contextThresholdPercentOverrides: { 'a/deep': 40 } }), 'a/deep'),
+    true,
+  );
 });
 
-test('clear drops a pending request before it is drained', async () => {
-  const controller = createPendingCompaction();
-  const activeContext = {
-    isIdle: () => false,
-    compact: () => {
-      throw new Error('a cleared request must not compact');
-    },
-  };
+test('override keys that name unknown models are reported and known ones are not', () => {
+  const cfg = config({ contextThresholdPercentOverrides: { 'a/deep': 40, 'b/missing': 60 } });
+  const known = new Set(['a/deep']);
 
-  assert.equal(controller.request(activeContext), true);
-  controller.clear();
-  assert.equal(await controller.run(activeContext), false);
+  assert.deepEqual(
+    findUnknownThresholdOverrides(cfg, (modelRef) => known.has(modelRef)),
+    ['b/missing'],
+  );
+  assert.deepEqual(
+    findUnknownThresholdOverrides(config(), () => true),
+    [],
+  );
+});
+
+test('session compaction requires pi enabled, an idle agent and the threshold', () => {
+  const cfg = config({ defaultContextThresholdPercent: 90 });
+  const usage = { percent: 95 };
+
+  assert.equal(shouldCompactSession(usage, cfg, undefined, { piCompactionEnabled: true, idle: true }), true);
+  assert.equal(shouldCompactSession(usage, cfg, undefined, { piCompactionEnabled: false, idle: true }), false);
+  assert.equal(shouldCompactSession(usage, cfg, undefined, { piCompactionEnabled: true, idle: false }), false);
+  assert.equal(shouldCompactSession({ percent: 50 }, cfg, undefined, { piCompactionEnabled: true, idle: true }), false);
+  assert.equal(shouldCompactSession(undefined, cfg, undefined, { piCompactionEnabled: true, idle: true }), false);
 });

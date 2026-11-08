@@ -2,21 +2,21 @@
 
 ## Project Overview
 
-The `pi-model-router` is an extension-first model router for the `pi` coding agent. It registers a custom logical provider (`router`) that exposes "profiles" as models (e.g., `router/balanced`). For every turn, the router intelligently selects an underlying concrete model based on task complexity, conversation phase, and user-defined rules.
+The `pi-model-router` is an extension-first model router for the `pi` coding agent. It registers each configured profile as a **pi virtual model** (`router/balanced`, `router/cheap`, …) via `pi.registerVirtualModel`. Pi keeps the selection on the virtual model and calls `route(request, ctx)` before every request, which returns the physical model and thinking level to dispatch to. Routing accounts for task complexity, conversation history, and manual pins.
 
 ## Architectural Principles
 
 - **Extension-First**: All functionality must be implemented as a `pi` extension without modifying `pi` core.
-- **Custom Provider**: Use `pi.registerProvider` to hook into the model lifecycle. The logical model (e.g., `router/balanced`) should remain stable while the underlying model changes transparently.
-- **Modularized Design**: Strictly follow the modular structure defined in Phase 3:
-  - `extensions/types.ts`: All interfaces and type definitions.
+- **Native Virtual Models**: Never register a delegating `router` provider or proxy provider streams. Use `pi.registerVirtualModel` and return `{ model, thinkingLevel, state }` from `route()`. Pi owns dispatch, retries, compaction and session state; assistant messages record the physical model, which keeps replay, `/session` cost and cache behaviour native. Pi replaces the returned model with its canonical catalog entry, so per-request attribution is applied through hooks instead. Because pi's header hook carries no provider identity, `before_provider_headers` adds the static OpenRouter and OpenCode attribution headers to every provider request (other providers ignore them); OpenCode Go requires `x-opencode-session` in particular. The body-level OpenRouter `session_id` is only injected for an agent-loop request the router actually routed to OpenRouter, since unknown body fields may be rejected. The classifier sets its own provider-specific headers directly. pi does not expose response headers for failed requests, so cooldowns are derived from the failure text.
+- **Modularized Design**: Strictly follow this module layout:
+  - `extensions/types.ts`: Shared interfaces and type definitions.
   - `extensions/config.ts`: Configuration loading, normalization, and merging.
   - `extensions/routing.ts`: Core routing logic (classifier, gating).
-  - `extensions/failover.ts`: Rate-limit detection and per-model-slug cooldowns.
-  - `extensions/provider.ts`: Custom `router` provider registration and delegation stream.
-  - `extensions/compaction.ts`: Deferred Pi session compaction at the settled-session boundary.
-  - `extensions/state.ts`: Session-persisted state management and snapshotting.
-  - `extensions/ui.ts`: UI status line and widget rendering logic.
+  - `extensions/failover.ts`: Failure classification and per-model-slug cooldowns.
+  - `extensions/provider.ts`: Virtual-model definitions and `route()` (tier/model selection, cooldowns, image filtering, thinking clamping).
+  - `extensions/compaction.ts`: Percentage-based proactive compaction policy.
+  - `extensions/state.ts`: Reads `pi.virtual-model-state` entries from the session branch.
+  - `extensions/ui.ts`: Status line rendering.
   - `extensions/commands.ts`: CLI command registrations and completions.
   - `extensions/index.ts`: Main entry point (orchestrator).
 
@@ -28,32 +28,37 @@ Routing follows a tiered system (`high`, `medium`, `low`) and an ordered decisio
 
 1. **Manual Pin**: Use tier pinned via `/router pin` if set.
 2. **Google Thinking Lock**: Preserve the exact model/tier when a Google tool-result continuation is detected.
-3. **LLM Classifier (Optional)**: Call `classifierModel` for intent categorization. Has final say unless overridden by a pin.
-4. **Default fallback**: If no classifier configured or no result yet, defaults to `medium`.
+3. **LLM Classifier (Optional)**: Call `classifierModels` for intent categorization. Has final say unless overridden by a pin. It runs on new user turns and on configured tool-continuation triggers (count, consecutive failures, interval).
+4. **Remembered tier**: Without a classifier decision, reuse the tier of the previous decision; fall back to `medium` when there is none.
+5. **Router-owned thinking**: The tier's `thinking` value is used for the request and mirrored into pi (`pi.setThinkingLevel`) so the footer/picker stay truthful. A manual level (`shift+tab`, `/thinking`) does not override routed requests.
 
 ### Phase 2: Requirement Matching (in `provider.ts`)
 
-The router searches tiers from the intent-suggested tier upwards using a two-pass strategy:
+The router walks the candidate chain of the chosen tier (primary, then `fallbacks`), escalating to higher tiers only when a tier has no usable model, and skips:
 
-1. **Pass 1 (Strict)**: Find a model that supports images (if present) and fits the current context within `defaultContextThresholdPercent` (or overrides).
-2. **Pass 2 (Last Resort)**: If Pass 1 fails, find a model that supports images but allow context truncation.
+1. **Images**: models whose `input` lacks `image` when the recent context contains one.
+2. **Cooldowns**: slugs benched by `failover.ts` (rate limit, transient, auth failures).
+3. **Credentials**: models whose provider has no configured auth (`modelRegistry.hasConfiguredAuth`).
+4. **Failed model**: on retry, the model carried by `request.failed` (or the last failed assistant message).
 
-### Phase 3: Execution & Fallbacks
+If no candidate complies, a benched or just-failed model is used as a last resort instead of failing the request.
 
-1. **Authentication**: Retrieve API keys for the selected model.
-2. **Delegation**: Stream the request to the target model with appropriate thinking levels.
-3. **Fallbacks**: If a model fails, the search continues to the next available model in the requirements-compliant list.
+Context fit is pi's job: it compacts before sending a request that does not fit the routed model. The router only adds proactive compaction on top, via the percentage policy in `compaction.ts`.
+
+### Phase 3: Execution
+
+The thinking level is clamped with pi-ai's `clampThinkingLevel` (upwards first), so a target that only supports higher levels is never dumbed down. `direct` requests (compaction summaries, extension calls) never classify and never mutate persisted routing state.
 
 ## Coding Standards
 
 - **TypeScript**: Strictly adhere to TypeScript. NEVER use the `any` type; prefer specific types or `unknown`.
 - **Functions**: Always use arrow functions (`const myFunc = () => ...`) instead of function statements (`function myFunc() ...`) for consistency and lexical scoping.
 - **Imports**: Use top-level static imports over inline `import()` or `require()` calls for consistency and cleaner ESM code.
-- **State Management**: Persist router state via `pi.appendEntry` with a custom `router-state` entry type to ensure branch-safe behavior.
-- **Error Handling**: Implement robust fallback chains for model failures (retrying with alternative models).
+- **State Management**: Return state from `route()` (pi stores it as a `pi.virtual-model-state` entry on the branch); append the same entry type from `/router` commands that change state outside a request. State changes on every request are waste — return `undefined` when nothing routing-relevant changed.
+- **Error Handling**: Bench a failed model slug via `failover.ts` and let pi retry; never loop inside the router. Context overflow must not bench a model.
 
 ## Documentation Reference
 
 - `docs/ARCHITECTURE.md`: Detailed architectural deep dive.
 - `README.md`: Usage and installation guide.
-- `model-router.example.json`: Reference for configuration structure.
+- `extensions/` source is the reference for configuration structure (`extensions/config.ts` + README config fields).

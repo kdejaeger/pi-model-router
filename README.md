@@ -4,7 +4,7 @@
 
 > Think of pi-model-router as an automatic transmission for your LLM — it shifts gears up or down depending on what you're doing, so you never waste compute on a trivial task or run out of reasoning power on a complex one.
 
-This extension (forked from [yeliu84/pi-model-router](https://github.com/yeliu84/pi-model-router)) for the [pi-coding-agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) automatically selects between high, medium, and low-tier LLMs on every few turns. It considers conversation history, context size and thresholds, image presence, manual tier pins, tool-result continuation patterns, previous routing decisions, and automatic fallbacks — with temporary per-model cooldowns after rate limits, and automatic settled-session compaction when a model's configured context threshold is exceeded.
+This extension (forked from [yeliu84/pi-model-router](https://github.com/yeliu84/pi-model-router)) for the [pi-coding-agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) automatically selects between high, medium, and low-tier LLMs on every few turns. It considers conversation history, image presence, manual tier pins, tool-result continuation patterns, previous routing decisions, and automatic fallbacks — with temporary per-model cooldowns after failures, and percentage-based proactive session compaction before a model's context window fills up.
 
 ## Table of Contents
 
@@ -20,7 +20,7 @@ This extension (forked from [yeliu84/pi-model-router](https://github.com/yeliu84
 
 ## Overview
 
-The pi-model-router registers itself as a **custom logical provider** (`router`) via `pi.registerProvider`. Each profile becomes a stable model (e.g., `router/cheap`). The model shown in your footer on the left stays fixed, while the underlying LLM changes per turn based on task complexity.
+The pi-model-router registers each profile as a **pi virtual model** (`router/cheap`, `router/balanced`, …). The model you select stays fixed while pi dispatches every request to a physical model the router picks for that request. Because selection and dispatch are separated by pi itself, assistant messages record the physical model that answered, `/session` costs stay per-model, and compaction and retries behave exactly as they do for any other model.
 
 ![Router footer](https://raw.githubusercontent.com/kdejaeger/pi-model-router/main/docs/footer.png)
 ![Router screenshot](https://raw.githubusercontent.com/kdejaeger/pi-model-router/main/docs/screenshot.png)
@@ -198,13 +198,12 @@ GATE 1: CLASSIFIER GATING
 
 POST-ROUTE CORRECTIONS (always apply)
   Image doesn't fit?  → Search current and higher tiers for a model supporting images
-  Context too full?   → Search current and higher tiers for a model with a bigger context window
 
-EXECUTION
-  Context over threshold? → Prefer roomier models; compact the session after the agent settles
-  Model rate limited? → Suspend that model temporarily; try the next eligible fallback
-  Other model error?  → Try fallbacks in order, then surface the error
-  Model got swapped?  → Re-assert the router model after the turn
+EXECUTION (route() returns a model + thinking level; pi sends the request)
+  Retry after a failure?  → Skip the failed model, bench it, take the next fallback
+  Model slug benched?     → Skip it until its cooldown expires
+  Model switched away?    → Disable the router and record the model
+  Context over threshold? → Compact the session after the agent settles
 ```
 
 ### Classifier Gating
@@ -224,11 +223,11 @@ When the classifier is skipped, the **previous routing decision** is reused dire
 
 ### Context Controls
 
-Modern models offer large context windows, but filling them to 100% before a tier switch is rarely desirable. Some models also increase pricing after a certain token threshold (e.g., double the input/output cost beyond 250K tokens). The context threshold lets you define the percentage of a model's window at which the router considers escalating to a higher tier; a request that still exceeds the selected model's threshold is sent as-is and schedules Pi's session compaction once the agent settles (see [Context Thresholds & Auto-Compaction](#context-thresholds--auto-compaction)).
+Filling a context window to 100% before compacting is rarely desirable, and some models increase pricing past a token threshold (e.g. double input/output cost beyond 250K tokens). Both settings below are percentages of the **routed model's own window**, so one policy scales across models with different windows. See [Context Thresholds & Proactive Compaction](#context-thresholds--proactive-compaction) for when compaction runs.
 
-**Context & Image Requirements** (`defaultContextThresholdPercent`): When the conversation context exceeds this percentage of a model's window, the router searches for a suitable model in the current or higher tiers.
+**Default Threshold** (`defaultContextThresholdPercent`): Percentage at which proactive compaction starts. Default `90`.
 
-**Per-Model Overrides** (`contextThresholdPercentOverrides`): Tune the context threshold for specific models. Keys are canonical model refs in `"provider/model"` format. Values are percentages; lower values cause the router to consider upgrading sooner.
+**Per-Model Overrides** (`contextThresholdPercentOverrides`): Tune the threshold per canonical model ref — e.g. compact a cheap long-context model at 95% while compacting an expensive one at 50%. Keys that name no loaded model are reported in the config warnings (see `/router status`), so a typo cannot silently disable an override.
 
 ```json
 {
@@ -244,7 +243,7 @@ Modern models offer large context windows, but filling them to 100% before a tie
 
 ### Fallback Chains
 
-Each tier can define `fallbacks` -- an ordered list of alternative models. If the primary model fails, the router tries each fallback once, in sequence, before surfacing an error.
+Each tier can define `fallbacks` -- an ordered list of alternative models. When a request fails, pi retries it and the router routes the retry to the next model in the chain, so a failure costs one retry rather than the whole turn.
 
 ```json
 {
@@ -259,31 +258,45 @@ Each tier can define `fallbacks` -- an ordered list of alternative models. If th
 }
 ```
 
-When a fallback is used, `decision.isFallback` is set to `true` and shown in the status. The tier's configured thinking level (or runtime override) applies to all fallback models -- if a fallback doesn't support the requested level, pi silently clamps it.
+When a fallback is used, `decision.isFallback` is set to `true` and shown in the status. The chosen tier's thinking level applies to every model in that tier; when a model does not support the requested level, the router clamps it with pi-ai's own `clampThinkingLevel` — which searches **upwards first**, so a model that only offers `high` gets `high` rather than being silently dumbed down to `off`.
 
-If a model fails during a turn, the router moves on to the next fallback in the chain without retrying the same model. Rate-limit failures are different: the exact model slug is suspended immediately, not retried, and that slug is skipped on later turns for the advertised retry delay or a 60-second default. Other models from the same provider stay eligible.
+Pi owns retries: when pi retries a failed request, `route()` sends it down the tier's chain instead of back to the failed model, and the failed slug is benched so later turns skip it while other candidates remain. Only when no other candidate can serve the request is the failed model tried again — as a last resort, ignoring its cooldown rather than failing the request. Retries are conditional on pi's retry settings — non-retryable failures such as quota/billing errors are not retried by pi, so the router instead benches the model when it sees the failed assistant message on the next request.
+
+- **Rate limits / quota / billing** — benched for the delay advertised in the failure text (e.g. "resets in 2hr 30min"), 60 seconds by default, capped at 24 hours. pi uses response headers for its own retry timing but does not expose them to extensions, so the router cannot read `retry-after` directly.
+- **Transient failures** (5xx, timeouts, dropped connections) — benched for 60 seconds.
+- **Credential/model failures** (401/403/404, model retired) — benched for 10 minutes.
+- **Context overflow** — never benches the model; pi compacts and retries instead.
+
+Other models from the same provider stay eligible, and a tier whose models are all benched still gets tried rather than failing outright.
 
 ### Image-Aware Auto-Routing
 
-When the user attaches an image, the router checks whether the routed model supports image inputs. If not, it searches for another model in the same tier that does. If none are found, it escalates to higher tiers until a suitable model is found.
+When the user attaches an image, the router restricts candidates to models that accept image input. If none in the routed tier can, it escalates to higher tiers until one is found, rather than letting pi substitute placeholders for the image.
 
-> **Note:** The search ensures that the selected model also fits the current context window requirements. To avoid landing on a model that can see images but not the full conversation, make sure your models have adequate context windows and image support configured.
+### OpenCode Session Headers
+
+OpenCode Go requires `x-opencode-session` on every inference request; without it requests can fail with `400 MissingSessionID` and prompt caching is disabled. Because pi's provider-header hook does not identify which provider is being called, the router sends `x-opencode-session` (the pi session id) and `x-opencode-client: pi` on every request — other providers ignore unknown headers.
+
+OpenRouter attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`) are likewise sent on every request. The body-level OpenRouter `session_id` is only added when the router has just dispatched the agent request to an OpenRouter model, because unknown body fields may be rejected by other providers.
 
 ### Google Thinking Tool Continuation
 
 When using Google models with thinking enabled, tool-result continuations require the **same model** to avoid thought-signature replay errors. The router detects this pattern and preserves the exact model/tier for the continuation turn.
 
-### Context Thresholds & Auto-Compaction
+### Context Thresholds & Proactive Compaction
 
-The router reports the **largest context window across all models in a profile** (scanning all tiers and their fallbacks for the maximum). Each model's usable context is governed by its configured threshold (`contextThresholdPercentOverrides`, default 90%) — a deliberately conservative "psychological maximum" that leaves room for responses and tool loops, well before the model's physical limit.
+The virtual model advertises the **largest context window across all models in the profile**, while pi resolves the real limits per request from the physical model it dispatches to:
 
-When the current context exceeds a candidate model's threshold, the router prefers roomier models (bigger context windows, higher tiers). A request that still exceeds the selected model's threshold is sent as-is, and the router schedules **Pi's existing session compaction**: after `agent_settled`, the session is compacted before the next prompt, so the oversized context heals instead of persisting. A delegated response that reports the selected model's context window is full schedules the same compaction. Compaction requests themselves do not schedule another compaction, and idle routing requests never schedule one. Auto-compaction can be disabled entirely with `"autoCompaction": false` in the router config.
+- **Fitting the conversation:** if the transcript does not fit the routed model, pi compacts before sending the request and still sends it to the model the router chose. Context size therefore never changes which model is routed.
+- **Compacting early:** after each settled turn, the router calls `ctx.compact()` when usage is at or above the configured percentage (see [Context Controls](#context-controls)). On large windows this fires before pi's own reserve (`contextWindow - compaction.reserveTokens`, 16k tokens by default), while on small windows pi's reserve can fire first — the two policies are complementary, not strictly ordered.
+
+Automatic compaction is controlled by pi: `ctx.compact()` ignores pi's setting, so the router honours `compaction.enabled` from `settings.json` and does nothing when it is `false`. The former router-level `autoCompaction` key is gone.
 
 ### Session & Debugging
 
-**Persistent State:** Router state persists across agent restarts AND conversation branches via `pi.appendEntry` with a custom `router-state` entry type. Pins, debug mode, the last routing decision, and the last non-router model are all preserved. State is **branch-safe** -- different conversation branches maintain independent state using `sessionManager.getBranch()`.
+**Persistent State:** Router state lives on the session branch as a `pi.virtual-model-state` entry — the same mechanism pi uses for any virtual model's `route()` state. Pins, debug mode, the last routing decision and the last non-router model are preserved, and each branch keeps its own copy, so `/tree` navigation, forks and compaction restore the state that belongs to that branch. `/router` commands append the entry directly; `route()` returns new state only when something routing-relevant changed.
 
-**Ephemeral State:** Rate-limit cooldowns are deliberately **not** persisted: they live in memory for the current process only, are shared across conversation branches, and reset on restart. They are short-lived — 60 seconds by default, extended to the provider's advertised retry delay (capped at 24 hours) when a `retry-after` header or reset time is available — so persistence would be machinery for nothing.
+**Ephemeral State:** Model cooldowns are deliberately **not** persisted: they live in memory for the current process, are shared across conversation branches, and reset on restart. They are short-lived (see [Fallback Chains](#fallback-chains)), so persistence would be machinery for nothing.
 
 **Status Line:** The router shows its status as a single line in the pi TUI status bar, e.g.:
 
@@ -293,8 +306,7 @@ When the current context exceeds a candidate model's threshold, the router prefe
 
 The status line may show decision flags in brackets when applicable:
 
-- `[fallback]` — a fallback model was used
-- `[context]` — context threshold triggered (escalated or sent as-is)
+- `[fallback]` — a fallback model was used instead of the tier's primary
 
 **Debug Notifications:** With `/router debug on`, routing decisions and classifier runs are logged as notifications with timestamps. The classifier notification shows why the classifier was triggered (`cont` = tool-result continuations since the last user message, `fail` = consecutive recent tool failures).
 
@@ -322,12 +334,13 @@ For details on merging order and validation, see [Config Merging Order](docs/ARC
 | Field                             | Type            | Default      | Description                                                                                                                                                                                                                                                                                                                           |
 | --------------------------------- | --------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `debug`                           | `boolean`       | `false`      | Enable debug mode. Equivalent to running `/router debug on` at startup.                                                                                                                                                                                                                                                               |
-| `classifierModels`                | `string[]`      | --           | Array of fast model refs (e.g. `["google/gemini-flash-latest"]`) used to classify user intent via LLM. Models are tried in order, providing fallback if one hits an error. When set, the classifier has final say on tier selection (gated by triggers below). Omit to always default to `medium` tier (no automatic tier switching). |
+| `classifierModels`                | `string[]`      | --           | Array of fast model refs (e.g. `["google/gemini-flash-latest"]`) used to classify user intent via LLM. Models are tried in order, providing fallback if one hits an error. When set, the classifier has final say on tier selection (gated by triggers below). Omit to route without a classifier: the remembered tier is reused, and `medium` is the initial default. |
 | `classifierModelThinking`         | `ThinkingLevel` | `off`        | Reasoning/thinking level for the classifier model calls. Defaults to `off` (no extended reasoning) to keep calls fast and cheap.                                                                                                                                                                                                      |
 | `classifierRunOnceAfterToolCount` | `number`        | `5`          | Run the classifier once after this many tool continuations (only after the first user message of a turn). Default: 5. Set to 0 to disable.                                                                                                                                                                                            |
 | `classifierRunAfterToolFailures`  | `number`        | `3`          | Run the classifier after this many consecutive tool failures (counting from the tail of the current turn). Default: 3.                                                                                                                                                                                                                |
 | `classifierInterval`              | `number`        | `15`         | Run the classifier every N tool continuations as a periodic re-check (crossed interval buckets). Default: 15. Set to 0 to disable.                                                                                                                                                                                                    |
-| `defaultContextThresholdPercent`  | `number`        | `90`         | Default percentage threshold of a model's context window. If session context usage exceeds this percentage, the router searches for a suitable model in the current or higher tiers.                                                                                                                                                  |
+| `defaultContextThresholdPercent`  | `number`        | `90`         | Percentage of the routed model's context window at which the router proactively compacts the session after it settles. See [Context Thresholds & Proactive Compaction](#context-thresholds--proactive-compaction).                                                                                                                    |
+| `contextThresholdPercentOverrides` | `object`       | --           | Per-model compaction thresholds keyed by `"provider/model"`, overriding `defaultContextThresholdPercent` for those models.                                                                                                                                                                                                            |
 | `profiles`                        | `object`        | _(required)_ | Map of profile definitions.                                                                                                                                                                                                                                                                                                           |
 
 ### Profile Definitions
@@ -338,13 +351,15 @@ Each profile defines three **tiers** (`high`, `medium`, `low`). Each tier config
 | ----------- | --------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `model`     | `string`        | _(required)_ | Canonical model ref in `"provider/model"` format (e.g. `"openai/gpt-5.4-pro"`).                                                                        |
 | `thinking`  | `ThinkingLevel` | --           | **Optional.** Reasoning/thinking level for this tier.                                                                                                  |
-| `fallbacks` | `string[]`      | --           | **Optional.** Ordered list of fallback model refs. If the primary model fails, the router tries each fallback once, in sequence, before surfacing an error. |
+| `fallbacks` | `string[]`      | --           | **Optional.** Ordered list of fallback model refs tried, in sequence, when the primary model fails. |
 
 **Valid thinking levels** (from least to most reasoning): `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 
+The router owns the thinking level: the classifier picks the tier, the tier's `thinking` value is used for the request, and the router mirrors it into pi so the footer and picker show the level that was actually sent. Changing the level with `shift+tab` or `/thinking` does not affect routed requests — change the tier's `thinking` config instead.
+
 ## Activating the Router
 
-When you define profiles in your config, each profile is registered as a model with the `router` provider — e.g., `router/balanced`, `router/cheap`. These models appear in pi's model list and are available for selection in pi's model switcher, just like any other model.
+When you define profiles in your config, each profile is registered as a pi **virtual model** under the `router` provider — e.g., `router/balanced`, `router/cheap`. They appear in pi's model list and are selected like any other model; pi then dispatches each request to the physical model the router picks.
 
 ### 1. Persistent activation (on session start)
 
@@ -363,7 +378,7 @@ All commands are accessible via `/router` in the pi chat interface. **Tab-comple
 
 ### `/router status`
 
-Show the current router status: enabled/disabled state, active profile and its pin, tier stickiness, last routing decision, debug mode, and history count.
+Show the current router status: enabled/disabled state, active profile and its pin, pins per profile, available profiles, last non-router model, debug mode, the last routing decision, and config warnings.
 
 ```
 /router

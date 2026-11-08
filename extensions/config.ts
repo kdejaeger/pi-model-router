@@ -1,23 +1,24 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  type Api,
-  type AssistantMessageEventStream,
-  type Context,
-  type Model,
-  type SimpleStreamOptions,
-} from '@earendil-works/pi-ai';
-import { streamSimple } from '@earendil-works/pi-ai/compat';
+import { type Api, type Model } from '@earendil-works/pi-ai';
 import { getAgentDir, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
-import type { RouterConfig, RouterProfile, RoutedTierConfig, ConfigLoadResult, ParsedConfigFile, RouterTier } from './types';
+import type {
+  RouterConfig,
+  RouterProfile,
+  RouterSessionIdentity,
+  RoutedTierConfig,
+  ConfigLoadResult,
+  ParsedConfigFile,
+  RouterTier,
+} from './types';
 
 export const ROUTER_TIERS = ['high', 'medium', 'low'] as const;
 
-const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const ROUTER_PIN_VALUES = ['clear', 'high', 'medium', 'low'] as const;
 
-const isObjectRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+export const isObjectRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 
 const isThinkingLevel = (value: unknown): value is ThinkingLevel =>
   typeof value === 'string' && THINKING_LEVELS.includes(value as ThinkingLevel);
@@ -90,7 +91,6 @@ const mergeConfig = (base: RouterConfig, override: Partial<RouterConfig>): Route
     classifierRunOnceAfterToolCount: override.classifierRunOnceAfterToolCount ?? base.classifierRunOnceAfterToolCount,
     classifierRunAfterToolFailures: override.classifierRunAfterToolFailures ?? base.classifierRunAfterToolFailures,
     classifierInterval: override.classifierInterval ?? base.classifierInterval,
-    autoCompaction: override.autoCompaction ?? base.autoCompaction,
     defaultContextThresholdPercent: override.defaultContextThresholdPercent ?? base.defaultContextThresholdPercent,
     contextThresholdPercentOverrides: override.contextThresholdPercentOverrides ?? base.contextThresholdPercentOverrides,
     profiles: mergedProfiles,
@@ -225,15 +225,16 @@ const normalizeConfig = (raw: RouterConfig): ConfigLoadResult => {
   }
 
   let defaultContextThresholdPercent = 90;
-  if (typeof raw.defaultContextThresholdPercent === 'number') {
-    if (raw.defaultContextThresholdPercent <= 0) {
+  const rawDefaultThreshold: unknown = raw.defaultContextThresholdPercent;
+  if (rawDefaultThreshold !== undefined) {
+    if (typeof rawDefaultThreshold !== 'number') {
       warnings.push(
-        `defaultContextThresholdPercent (${raw.defaultContextThresholdPercent}) is not a positive number. Falling back to 90.`,
+        `defaultContextThresholdPercent (${JSON.stringify(rawDefaultThreshold)}) is not a number. Falling back to 90.`,
       );
-    } else if (raw.defaultContextThresholdPercent > 100) {
-      warnings.push(`defaultContextThresholdPercent (${raw.defaultContextThresholdPercent}) exceeds 100. Falling back to 90.`);
+    } else if (rawDefaultThreshold < 1 || rawDefaultThreshold > 100) {
+      warnings.push(`defaultContextThresholdPercent (${rawDefaultThreshold}) must be between 1 and 100. Falling back to 90.`);
     } else {
-      defaultContextThresholdPercent = raw.defaultContextThresholdPercent;
+      defaultContextThresholdPercent = rawDefaultThreshold;
     }
   }
 
@@ -250,9 +251,9 @@ const normalizeConfig = (raw: RouterConfig): ConfigLoadResult => {
             );
             return [];
           }
-          if (typeof val !== 'number' || val <= 0) {
+          if (typeof val !== 'number' || val < 1 || val > 100) {
             warnings.push(
-              `Ignored contextThresholdPercentOverride "${key}" (${JSON.stringify(val)}): expected a positive number.`,
+              `Ignored contextThresholdPercentOverride "${key}" (${JSON.stringify(val)}): expected a percentage between 1 and 100.`,
             );
             return [];
           }
@@ -310,7 +311,6 @@ const normalizeConfig = (raw: RouterConfig): ConfigLoadResult => {
       classifierRunOnceAfterToolCount,
       classifierRunAfterToolFailures,
       classifierInterval,
-      autoCompaction: raw.autoCompaction !== false,
       defaultContextThresholdPercent,
       contextThresholdPercentOverrides,
       profiles: normalizedProfiles,
@@ -348,23 +348,32 @@ export const OPENROUTER_ATTR_HEADERS: Readonly<Record<string, string>> = {
 };
 
 /**
- * OpenCode session attribution headers. pi computes these against the requested
- * (logical router) model, so they never reach delegated requests — re-apply them
- * for the delegated target, mirroring pi's own provider-attribution rule.
+ * OpenCode Go requires `x-opencode-session` on every inference request (missing it can
+ * return 400 MissingSessionID and breaks prompt caching); `x-opencode-client` identifies
+ * the client. pi's header hook has no provider identity, so the extension sends these on
+ * all requests — other providers ignore unknown headers.
  */
-export const resolveOpenCodeAttrHeaders = (provider: string, sessionId: string | undefined): Record<string, string> =>
-  sessionId && (provider === 'opencode' || provider === 'opencode-go')
-    ? { 'x-opencode-session': sessionId, 'x-opencode-client': 'pi' }
-    : {};
+export const resolveOpenCodeAttrHeaders = (sessionId: string | undefined): Readonly<Record<string, string>> => ({
+  'x-opencode-client': 'pi',
+  ...(sessionId ? { 'x-opencode-session': sessionId } : {}),
+});
+
+/**
+ * OpenRouter groups a conversation by `session_id`. Prefer the labelled form pi uses
+ * elsewhere (session name plus a short id) and fall back to the raw session id.
+ */
+export const resolveOpenRouterSessionId = (sessionProvider?: RouterSessionIdentity): string | undefined => {
+  const rawId = sessionProvider?.getSessionId();
+  const name = sessionProvider?.getSessionName();
+  return name && rawId ? `${name.replace(/\s+/g, '-')}-${rawId.slice(0, 8)}` : rawId;
+};
 
 /** Create an onPayload handler that injects session_id for OpenRouter session tracking. */
 export const createOpenRouterOnPayload = (
-  sessionProvider?: { getSessionId(): string; getSessionName(): string | undefined },
+  sessionProvider?: RouterSessionIdentity,
   origOnPayload?: (payload: unknown, model: Model<Api>) => unknown | Promise<unknown>,
 ): ((payload: unknown, model: Model<Api>) => Promise<unknown>) | undefined => {
-  const rawId = sessionProvider?.getSessionId();
-  const name = sessionProvider?.getSessionName();
-  const sessionId = name && rawId ? `${name.replace(/\s+/g, '-')}-${rawId.slice(0, 8)}` : rawId;
+  const sessionId = resolveOpenRouterSessionId(sessionProvider);
   if (!sessionId) return undefined;
   return async (p: unknown, m: Model<Api>) => {
     const payload = origOnPayload ? ((await origOnPayload(p, m)) ?? p) : p;
@@ -374,43 +383,3 @@ export const createOpenRouterOnPayload = (
 
 export const resolveProfileName = (config: RouterConfig, requested?: string): string | undefined =>
   requested && config.profiles[requested] ? requested : undefined;
-
-/**
- * Duck-typing interface for forward-compatible dispatch with Pi ModelRegistry
- * runtimes that register custom provider stream handlers.
- */
-interface RegistryWithProviderDispatch {
-  getRegisteredProviderConfig?(providerName: string):
-    | {
-        api?: Api;
-        streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
-      }
-    | undefined;
-  getRegisteredNativeProvider?(providerName: string):
-    | {
-        streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
-      }
-    | undefined;
-}
-
-/**
- * Dispatch streaming to a registered custom provider if available,
- * falling back to the global compatibility streamSimple.
- */
-export const dispatchStream = (
-  model: Model<Api>,
-  context: Context,
-  options: SimpleStreamOptions,
-  modelRegistry?: ExtensionContext['modelRegistry'],
-): AssistantMessageEventStream => {
-  const registry = modelRegistry as unknown as RegistryWithProviderDispatch | undefined;
-  const providerConfig = registry?.getRegisteredProviderConfig?.(model.provider);
-  if (providerConfig?.streamSimple && (!providerConfig.api || providerConfig.api === model.api)) {
-    return providerConfig.streamSimple(model, context, options);
-  }
-  const nativeProvider = registry?.getRegisteredNativeProvider?.(model.provider);
-  if (nativeProvider?.streamSimple) {
-    return nativeProvider.streamSimple(model, context, options);
-  }
-  return streamSimple(model, context, options);
-};

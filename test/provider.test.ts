@@ -1,454 +1,620 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { type Api, createAssistantMessageEventStream, getSupportedThinkingLevels, type Model } from '@earendil-works/pi-ai';
-import { registerRouterProvider } from '../extensions/provider.ts';
+import type { Api, Message, Model } from '@earendil-works/pi-ai';
+import type { ExtensionAPI, ExtensionContext, ModelRouteRequest } from '@earendil-works/pi-coding-agent';
+import { buildVirtualModelDefinition, registerRouterModels, routeRouterRequest } from '../extensions/provider.ts';
+import type {
+  RouterConfig,
+  RouterProviderActions,
+  RouterProviderState,
+  RoutingDecision,
+  VirtualRouterState,
+} from '../extensions/types.ts';
 
-const zeroUsage = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+type FakeRegistry = Pick<ExtensionContext['modelRegistry'], 'find' | 'hasConfiguredAuth'>;
 
-const makeModel = (provider: string, id: string) => ({
-  provider,
-  id,
+const makeModel = (provider: string, id: string, overrides: Partial<Model<Api>> = {}): Model<Api> =>
+  ({
+    provider,
+    id,
+    name: id,
+    api: 'test-api',
+    baseUrl: `https://${provider}.test`,
+    reasoning: false,
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 8_000,
+    ...overrides,
+  }) as Model<Api>;
+
+const makeRegistry = (models: Model<Api>[], unconfigured: string[] = []): FakeRegistry => ({
+  find: (provider: string, modelId: string) => models.find((model) => model.provider === provider && model.id === modelId),
+  hasConfiguredAuth: (model: Model<Api>) => !unconfigured.includes(`${model.provider}/${model.id}`),
+});
+
+const asRegistry = (registry: FakeRegistry): ExtensionContext['modelRegistry'] =>
+  registry as unknown as ExtensionContext['modelRegistry'];
+
+const makeState = (
+  config: RouterConfig,
+  registry: FakeRegistry,
+  overrides: Partial<RouterProviderState> = {},
+): RouterProviderState => ({
+  lastLoadedModelKeys: '',
+  registeredProfiles: [],
+  currentConfig: config,
+  currentModelRegistry: asRegistry(registry),
+  selectedProfile: 'balanced',
+  routerEnabled: true,
+  lastDecision: undefined,
+  pinnedTierByProfile: {},
+  debugEnabled: false,
+  modelCooldowns: new Map(),
+  lastNonRouterModel: undefined,
+  lastConfigWarnings: [],
+  lastBenchedFailure: undefined,
+  ...overrides,
+});
+
+const noopActions: RouterProviderActions = { updateStatus: () => {}, syncThinkingLevel: () => {} };
+
+const virtualModel = (profileName = 'balanced'): Model<Api> => makeModel('router', profileName, { api: 'pi-virtual' });
+
+const makeRequest = (overrides: Partial<ModelRouteRequest<VirtualRouterState>> = {}): ModelRouteRequest<VirtualRouterState> => ({
+  model: virtualModel(),
+  thinkingLevel: 'off',
+  reason: 'user',
+  messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
+  ...overrides,
+});
+
+const toolResultMessage = (): Message => ({
+  role: 'toolResult',
+  toolCallId: 'call-1',
+  toolName: 'read',
+  content: [{ type: 'text', text: 'ok' }],
+  isError: false,
+  timestamp: 2,
+});
+
+const assistantError = (provider: string, id: string, errorMessage?: string, timestamp = 3): Message => ({
+  role: 'assistant',
+  content: [],
   api: 'test-api',
-  baseUrl: `https://${provider}.test`,
-  reasoning: false,
-  input: ['text'],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 200_000,
-  maxTokens: 8_000,
+  provider,
+  model: id,
+  usage: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
+  stopReason: 'error',
+  ...(errorMessage ? { errorMessage } : {}),
+  timestamp,
 });
 
-const makeErrorStream = (
-  model: ReturnType<typeof makeModel>,
-  gatewayFetch?: (input: string, init?: RequestInit) => Promise<Response>,
-  errorMessage = 'HTTP 429 rate limit exceeded',
-) => {
-  const stream = createAssistantMessageEventStream();
-  queueMicrotask(async () => {
-    // Optionally mirror the real failure path first: the SDK calls the injected fetch and
-    // the gateway answers 429 before the error event reaches the router.
-    await gatewayFetch?.('https://gateway.test/v1/chat/completions', {});
-    stream.push({
-      type: 'error',
-      reason: 'error',
-      error: {
-        role: 'assistant',
-        content: [],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: zeroUsage,
-        stopReason: 'error',
-        errorMessage,
-        timestamp: Date.now(),
-      },
-    });
-    stream.end();
+const assistantMessage = (errorMessage?: string): Extract<Message, { role: 'assistant' }> => ({
+  role: 'assistant',
+  content: [],
+  api: 'test-api',
+  provider: 'a',
+  model: 'primary',
+  usage: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
+  stopReason: 'error',
+  ...(errorMessage ? { errorMessage } : {}),
+  timestamp: 3,
+});
+
+const userMessage = (): Message => ({ role: 'user', content: 'hello', timestamp: 1 });
+
+const imageMessage = (): Message => ({
+  role: 'user',
+  content: [{ type: 'image', data: 'x', mimeType: 'image/png' }],
+  timestamp: 1,
+});
+
+const imageToolResult = (): Message => ({
+  role: 'toolResult',
+  toolCallId: 'call-image',
+  toolName: 'read',
+  content: [{ type: 'image', data: 'x', mimeType: 'image/png' }],
+  isError: false,
+  timestamp: 2,
+});
+
+const makeDecision = (overrides: Partial<RoutingDecision> = {}): RoutingDecision => ({
+  profile: 'balanced',
+  tier: 'medium',
+  targetProvider: 'a',
+  targetModelId: 'primary',
+  targetLabel: 'a/primary',
+  reasoning: 'Classifier: medium work',
+  thinking: 'off',
+  timestamp: 1,
+  lastClassifierRunToolCount: 0,
+  ...overrides,
+});
+
+const balancedConfig = (models: { high?: string; medium?: string; low?: string; fallbacks?: string[] }): RouterConfig => ({
+  profiles: {
+    balanced: {
+      ...(models.high ? { high: { model: models.high } } : {}),
+      ...(models.medium ? { medium: { model: models.medium, fallbacks: models.fallbacks } } : {}),
+      ...(models.low ? { low: { model: models.low } } : {}),
+    },
+  },
+});
+
+const fakeContext = (sessionId = 'abcdef123456', sessionName = 'my session'): ExtensionContext =>
+  ({ sessionManager: { getSessionId: () => sessionId, getSessionName: () => sessionName } }) as unknown as ExtensionContext;
+
+test('a profile advertises the union of its targets thinking levels, including max', () => {
+  const registry = makeRegistry([
+    makeModel('a', 'plain'),
+    makeModel('b', 'deep', { reasoning: true, thinkingLevelMap: { max: 'max', xhigh: 'xhigh' } }),
+  ]);
+  const definition = buildVirtualModelDefinition(
+    'balanced',
+    { high: { model: 'b/deep' }, low: { model: 'a/plain' } },
+    asRegistry(registry),
+  );
+
+  assert.equal(definition.provider, 'router');
+  assert.equal(definition.id, 'balanced');
+  assert.ok(definition.thinkingLevels?.includes('max'));
+  assert.ok(definition.thinkingLevels?.includes('xhigh'));
+  assert.equal(definition.contextWindow, 200_000);
+});
+
+test('a non-reasoning-only profile advertises off only', () => {
+  const registry = makeRegistry([makeModel('a', 'plain')]);
+  const definition = buildVirtualModelDefinition('balanced', { low: { model: 'a/plain' } }, asRegistry(registry));
+  assert.deepEqual(definition.thinkingLevels, ['off']);
+});
+
+test('route picks the tier primary and clamps thinking up to what the target supports', async () => {
+  const registry = makeRegistry([
+    makeModel('a', 'deep', {
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, xhigh: null, max: null },
+    }),
+  ]);
+  const state = makeState(balancedConfig({ medium: 'a/deep' }), registry);
+
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  assert.equal(route.model.provider, 'a');
+  assert.equal(route.model.id, 'deep');
+  // Only 'high' is supported, so a requested 'medium' clamps upward rather than off.
+  assert.equal(route.thinkingLevel, 'high');
+  assert.equal(state.lastDecision?.targetLabel, 'a/deep');
+  assert.equal(state.lastDecision?.isFallback, false);
+});
+
+test('route skips a suspended model and falls back within the tier', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const cooldowns = new Map([['a/primary', Date.now() + 60_000]]);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry, {
+    modelCooldowns: cooldowns,
   });
-  return stream;
-};
 
-const makeSuccessStream = (model: ReturnType<typeof makeModel>) => {
-  const stream = createAssistantMessageEventStream();
-  queueMicrotask(() => {
-    stream.push({
-      type: 'done',
-      reason: 'stop',
-      message: {
-        role: 'assistant',
-        content: [{ type: 'text', text: 'ok' }],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: zeroUsage,
-        stopReason: 'stop',
-        timestamp: Date.now(),
-      },
-    });
-    stream.end();
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'backup');
+  assert.equal(state.lastDecision?.isFallback, true);
+});
+
+test('route ignores cooldowns when every candidate is suspended', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary')]);
+  const cooldowns = new Map([['a/primary', Date.now() + 60_000]]);
+  const state = makeState(balancedConfig({ medium: 'a/primary' }), registry, { modelCooldowns: cooldowns });
+
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'primary');
+});
+
+test('a retry skips the model that just failed and benches it', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry, {
+    lastDecision: makeDecision(),
   });
-  return stream;
-};
 
-const consume = async (stream: AsyncIterable<unknown>) => {
-  for await (const _event of stream) {
-    // Drain the stream so the delegated request completes.
-  }
-};
-
-test('rate-limited model slugs are skipped individually on later turns', async () => {
-  const models = [makeModel('provider-a', 'model-a'), makeModel('provider-a', 'model-a-2'), makeModel('provider-b', 'model-b')];
-  const byKey = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
-  const calls: string[] = [];
-  const modelRegistry = {
-    find: (provider: string, id: string) => byKey.get(`${provider}/${id}`),
-    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'test-key', headers: {} }),
-    getRegisteredProviderConfig: (provider: string) => ({
-      api: 'test-api',
-      streamSimple: (model: ReturnType<typeof makeModel>) => {
-        calls.push(`${model.provider}/${model.id}`);
-        return model.provider === 'provider-a' ? makeErrorStream(model) : makeSuccessStream(model);
+  const route = await routeRouterRequest(
+    makeRequest({
+      reason: 'retry',
+      failed: {
+        model: makeModel('a', 'primary'),
+        thinkingLevel: 'off',
+        message: assistantMessage('HTTP 500 internal server error'),
       },
     }),
-  };
-  const notifications: string[] = [];
-  const ctx = {
-    model: undefined,
-    isIdle: () => false,
-    getContextUsage: () => ({ tokens: 0, contextWindow: 200_000, percent: 0 }),
-    ui: { notify: (message: string) => notifications.push(message) },
-    getSystemPrompt: () => '',
-    sessionManager: { getSessionId: () => 'test', getSessionName: () => undefined },
-  };
-  const registered: Array<{ name: string; config: { models?: Array<{ id: string }> } }> = [];
-  const pi = {
-    registerProvider: (name: string, config: { models?: Array<{ id: string }> }) => registered.push({ name, config }),
-    setThinkingLevel: () => {},
-  };
-  const modelCooldowns = new Map<string, number>();
-  const state = {
-    lastLoadedModelKeys: '',
-    currentConfig: {
-      profiles: {
-        balanced: {
-          high: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
-          medium: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
-          low: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
-        },
-      },
-    },
-    currentModelRegistry: modelRegistry,
-    lastExtensionContext: ctx,
-    selectedProfile: 'balanced',
-    routerEnabled: true,
-    lastDecision: undefined,
-    pinnedTierByProfile: {},
-    debugEnabled: false,
-    modelCooldowns,
-  };
-  registerRouterProvider(pi, state, {
-    persistState: () => {},
-    updateStatus: () => {},
-    requestContextCompaction: () => {},
-  });
-
-  const routerRegistration = registered.find((entry) => entry.name === 'router');
-  assert.ok(routerRegistration?.config.models?.[0]);
-  const routerModel = routerRegistration.config.models[0];
-  ctx.model = { provider: 'router', id: routerModel.id };
-  const context = { messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }], timestamp: Date.now() }] };
-
-  await consume(routerRegistration.config.streamSimple(routerModel, context, {}));
-  assert.deepEqual(calls, ['provider-a/model-a', 'provider-a/model-a-2', 'provider-b/model-b']);
-  assert.equal(
-    notifications.some((message) => message.includes('suspended')),
-    true,
+    undefined,
+    state,
+    noopActions,
   );
 
-  await consume(routerRegistration.config.streamSimple(routerModel, context, {}));
-  assert.deepEqual(calls, ['provider-a/model-a', 'provider-a/model-a-2', 'provider-b/model-b', 'provider-b/model-b']);
+  assert.equal(route.model.id, 'backup');
+  assert.equal(state.modelCooldowns.has('a/primary'), true);
 });
 
-test('a gateway retry-after header observed via the injected fetch drives the suspension length', async () => {
-  const models = [makeModel('provider-a', 'model-a'), makeModel('provider-b', 'model-b')];
-  const byKey = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
-  const calls: string[] = [];
-  const modelRegistry = {
-    find: (provider: string, id: string) => byKey.get(`${provider}/${id}`),
-    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'test-key', headers: {} }),
-    getRegisteredProviderConfig: (provider: string) => ({
-      api: 'test-api',
-      streamSimple: (
-        model: ReturnType<typeof makeModel>,
-        _context: unknown,
-        options?: { fetch?: (input: string, init?: RequestInit) => Promise<Response> },
-      ) => {
-        calls.push(`${model.provider}/${model.id}`);
-        return model.provider === 'provider-a' ? makeErrorStream(model, options?.fetch) : makeSuccessStream(model);
-      },
+test('a retry without an error message still skips the failed model', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry, {
+    lastDecision: makeDecision(),
+  });
+
+  const route = await routeRouterRequest(
+    makeRequest({
+      reason: 'retry',
+      failed: { model: makeModel('a', 'primary'), thinkingLevel: 'off', message: assistantMessage() },
     }),
-  };
-  const notifications: string[] = [];
-  const ctx = {
-    model: undefined,
-    isIdle: () => false,
-    getContextUsage: () => ({ tokens: 0, contextWindow: 200_000, percent: 0 }),
-    ui: { notify: (message: string) => notifications.push(message) },
-    getSystemPrompt: () => '',
-    sessionManager: { getSessionId: () => 'test', getSessionName: () => undefined },
-  };
-  const registered: Array<{ name: string; config: { models?: Array<{ id: string }> } }> = [];
-  const pi = {
-    registerProvider: (name: string, config: { models?: Array<{ id: string }> }) => registered.push({ name, config }),
-    setThinkingLevel: () => {},
-  };
-  const modelCooldowns = new Map<string, number>();
-  const state = {
-    lastLoadedModelKeys: '',
-    currentConfig: {
-      profiles: {
-        balanced: {
-          high: { model: 'provider-a/model-a', fallbacks: ['provider-b/model-b'] },
-          medium: { model: 'provider-a/model-a', fallbacks: ['provider-b/model-b'] },
-          low: { model: 'provider-a/model-a', fallbacks: ['provider-b/model-b'] },
-        },
-      },
-    },
-    currentModelRegistry: modelRegistry,
-    lastExtensionContext: ctx,
-    selectedProfile: 'balanced',
-    routerEnabled: true,
-    lastDecision: undefined,
-    pinnedTierByProfile: {},
-    debugEnabled: false,
-    modelCooldowns,
-  };
-  registerRouterProvider(pi, state, {
-    persistState: () => {},
-    updateStatus: () => {},
-    requestContextCompaction: () => {},
-  });
-
-  const routerRegistration = registered.find((entry) => entry.name === 'router');
-  assert.ok(routerRegistration?.config.models?.[0]);
-  const routerModel = routerRegistration.config.models[0];
-  ctx.model = { provider: 'router', id: routerModel.id };
-  const context = { messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }], timestamp: Date.now() }] };
-
-  // Stand-in for the network layer: the capture wrapper wraps this stub, so the 429 and
-  // its retry-after header stay fully in-memory.
-  const outerOptions = {
-    fetch: async () => new Response('rate limited', { status: 429, headers: { 'retry-after': '120' } }),
-  };
-
-  await consume(routerRegistration.config.streamSimple(routerModel, context, outerOptions));
-  assert.deepEqual(calls, ['provider-a/model-a', 'provider-b/model-b']);
-  assert.ok(
-    notifications.some((message) => message.includes('suspended for 2min')),
-    notifications.join(' | '),
+    undefined,
+    state,
+    noopActions,
   );
 
-  // The header-derived 2min cooldown keeps model-a benched on the next turn.
-  await consume(routerRegistration.config.streamSimple(routerModel, context, outerOptions));
-  assert.deepEqual(calls, ['provider-a/model-a', 'provider-b/model-b', 'provider-b/model-b']);
+  assert.equal(route.model.id, 'backup');
+  // No error text means nothing to classify, so the model is not benched.
+  assert.equal(state.modelCooldowns.has('a/primary'), false);
 });
 
-test('a non-rate-limit failure is attempted exactly once before falling back', async () => {
-  const models = [makeModel('provider-a', 'model-a'), makeModel('provider-a', 'model-a-2'), makeModel('provider-b', 'model-b')];
-  const byKey = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
-  const calls: string[] = [];
-  const modelRegistry = {
-    find: (provider: string, id: string) => byKey.get(`${provider}/${id}`),
-    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'test-key', headers: {} }),
-    getRegisteredProviderConfig: (provider: string) => ({
-      api: 'test-api',
-      streamSimple: (model: ReturnType<typeof makeModel>) => {
-        calls.push(`${model.provider}/${model.id}`);
-        return model.provider === 'provider-a'
-          ? makeErrorStream(model, undefined, 'HTTP 503 service unavailable')
-          : makeSuccessStream(model);
-      },
+test('a transcript failure is benched once and does not permanently exclude the model', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const messages = [userMessage(), assistantError('a', 'primary', 'HTTP 500 internal server error')];
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
+
+  const first = await routeRouterRequest(makeRequest({ messages }), undefined, state, noopActions);
+  assert.equal(first.model.id, 'backup');
+  assert.ok(state.modelCooldowns.get('a/primary'));
+
+  // Cooldown expires: the model is eligible again and is not re-benched by the same error.
+  state.modelCooldowns.clear();
+  const second = await routeRouterRequest(makeRequest({ messages, state: first.state }), undefined, state, noopActions);
+
+  assert.equal(second.model.id, 'primary');
+  assert.equal(state.modelCooldowns.has('a/primary'), false);
+});
+
+test('a continuation keeps the remembered tier instead of reclassifying', async () => {
+  const registry = makeRegistry([makeModel('a', 'deep'), makeModel('b', 'cheap', { contextWindow: 100_000 })]);
+  const state = makeState(balancedConfig({ high: 'a/deep', low: 'b/cheap' }), registry, {
+    lastDecision: makeDecision({
+      tier: 'high',
+      targetModelId: 'deep',
+      targetLabel: 'a/deep',
+      reasoning: 'Classifier: architecture work',
     }),
+  });
+
+  const route = await routeRouterRequest(
+    makeRequest({ reason: 'continuation', messages: [toolResultMessage()] }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(route.model.id, 'deep');
+  assert.equal(state.lastDecision?.tier, 'high');
+});
+
+test('the Google thinking lock stays on the remembered model even when the primary is available', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('google', 'gemini', { reasoning: true })]);
+  const state = makeState(balancedConfig({ medium: 'a/primary' }), registry, {
+    lastDecision: makeDecision({
+      targetProvider: 'google',
+      targetModelId: 'gemini',
+      targetLabel: 'google/gemini',
+      thinking: 'high',
+    }),
+  });
+
+  const route = await routeRouterRequest(
+    makeRequest({ reason: 'continuation', messages: [userMessage(), toolResultMessage()] }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(route.model.provider, 'google');
+  assert.equal(route.model.id, 'gemini');
+});
+
+test('a direct request reuses the remembered model and leaves routing state untouched', async () => {
+  const registry = makeRegistry([makeModel('a', 'deep')]);
+  const remembered = makeDecision({
+    tier: 'high',
+    targetModelId: 'deep',
+    targetLabel: 'a/deep',
+    reasoning: 'Classifier: architecture work',
+  });
+  const state = makeState(balancedConfig({ high: 'a/deep' }), registry, { lastDecision: remembered });
+
+  const route = await routeRouterRequest(makeRequest({ reason: 'direct' }), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'deep');
+  assert.equal(route.state, undefined);
+  assert.equal(state.lastDecision, remembered);
+});
+
+test('a direct request with an image skips a text-only model', async () => {
+  const registry = makeRegistry([makeModel('a', 'text-only', { input: ['text'] }), makeModel('b', 'vision')]);
+  const state = makeState(balancedConfig({ medium: 'a/text-only', fallbacks: ['b/vision'] }), registry);
+
+  const route = await routeRouterRequest(
+    makeRequest({ reason: 'direct', messages: [imageMessage()] }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(route.model.id, 'vision');
+});
+
+test('the tier thinking level wins and is mirrored into pi', async () => {
+  const synced: string[] = [];
+  const registry = makeRegistry([makeModel('a', 'deep', { reasoning: true, thinkingLevelMap: { max: 'max' } })]);
+  const state = makeState(balancedConfig({ medium: 'a/deep' }), registry);
+  const actions: RouterProviderActions = {
+    updateStatus: () => {},
+    syncThinkingLevel: (level) => synced.push(level),
   };
-  const notifications: string[] = [];
-  const ctx = {
-    model: undefined,
-    isIdle: () => false,
-    getContextUsage: () => ({ tokens: 0, contextWindow: 200_000, percent: 0 }),
-    ui: { notify: (message: string) => notifications.push(message) },
-    getSystemPrompt: () => '',
-    sessionManager: { getSessionId: () => 'test', getSessionName: () => undefined },
-  };
-  const registered: Array<{ name: string; config: { models?: Array<{ id: string }> } }> = [];
+
+  const route = await routeRouterRequest(makeRequest({ thinkingLevel: 'max' }), undefined, state, actions);
+
+  // The manual session level is ignored; the tier's level is routed and mirrored.
+  assert.equal(route.thinkingLevel, 'medium');
+  assert.deepEqual(synced, ['medium']);
+});
+
+test('a model without configured credentials is skipped', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')], ['a/primary']);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
+
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'backup');
+});
+
+test('an image forces a target that accepts image input', async () => {
+  const registry = makeRegistry([makeModel('a', 'text-only', { input: ['text'] }), makeModel('b', 'vision')]);
+  const state = makeState(balancedConfig({ medium: 'a/text-only', fallbacks: ['b/vision'] }), registry);
+
+  const route = await routeRouterRequest(makeRequest({ messages: [imageMessage()] }), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'vision');
+});
+
+test('routing state is only persisted when something routing-relevant changed', async () => {
+  const registry = makeRegistry([makeModel('a', 'deep')]);
+  const config = balancedConfig({ medium: 'a/deep' });
+  const state = makeState(config, registry);
+
+  const first = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+  assert.ok(first.state);
+
+  const second = await routeRouterRequest(makeRequest({ state: first.state }), undefined, state, noopActions);
+  assert.equal(second.state, undefined);
+});
+
+test('registration registers each profile once and unregisters removed profiles', () => {
+  const registry = makeRegistry([makeModel('a', 'deep'), makeModel('b', 'cheap')]);
+  const state = makeState(balancedConfig({ high: 'a/deep', low: 'b/cheap' }), registry);
+  const registered: string[] = [];
+  const unregistered: string[] = [];
   const pi = {
-    registerProvider: (name: string, config: { models?: Array<{ id: string }> }) => registered.push({ name, config }),
-    setThinkingLevel: () => {},
+    registerVirtualModel: (definition: { provider: string; id: string }) =>
+      registered.push(`${definition.provider}/${definition.id}`),
+    unregisterVirtualModel: (provider: string, id: string) => unregistered.push(`${provider}/${id}`),
+  } as unknown as ExtensionAPI;
+
+  registerRouterModels(pi, state, noopActions);
+  assert.deepEqual(registered, ['router/balanced']);
+
+  registerRouterModels(pi, state, noopActions);
+  assert.deepEqual(registered, ['router/balanced']);
+
+  const withoutProfiles: RouterProviderState = {
+    ...state,
+    currentConfig: { profiles: {} },
+    lastLoadedModelKeys: state.lastLoadedModelKeys,
+    registeredProfiles: [...state.registeredProfiles],
   };
-  const modelCooldowns = new Map<string, number>();
-  const state = {
-    lastLoadedModelKeys: '',
-    currentConfig: {
+  registerRouterModels(pi, withoutProfiles, noopActions);
+  assert.deepEqual(unregistered, ['router/balanced']);
+});
+
+test('routing rejects an unknown profile', async () => {
+  const registry = makeRegistry([makeModel('a', 'deep')]);
+  const state = makeState(balancedConfig({ medium: 'a/deep' }), registry);
+
+  await assert.rejects(
+    () => routeRouterRequest(makeRequest({ model: virtualModel('missing') }), undefined, state, noopActions),
+    /Unknown router profile: missing/,
+  );
+});
+
+test('routing rejects a request when the model registry is unavailable', async () => {
+  const state: RouterProviderState = {
+    ...makeState(balancedConfig({ medium: 'a/deep' }), makeRegistry([makeModel('a', 'deep')])),
+    currentModelRegistry: undefined,
+  };
+
+  await assert.rejects(() => routeRouterRequest(makeRequest(), undefined, state, noopActions), /registry is unavailable/);
+});
+
+test('routing rejects a request when no configured model is resolvable', async () => {
+  const registry = makeRegistry([]);
+  const state = makeState(balancedConfig({ medium: 'a/missing', fallbacks: ['b/also-missing'] }), registry);
+
+  await assert.rejects(() => routeRouterRequest(makeRequest(), undefined, state, noopActions), /No usable model/);
+});
+
+test('a direct request skips a benched low tier and escalates to the next tier', async () => {
+  const registry = makeRegistry([makeModel('a', 'low'), makeModel('a', 'mid'), makeModel('a', 'high')]);
+  const state = makeState(
+    {
       profiles: {
         balanced: {
-          high: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
-          medium: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
-          low: { model: 'provider-a/model-a', fallbacks: ['provider-a/model-a-2', 'provider-b/model-b'] },
+          low: { model: 'a/low' },
+          medium: { model: 'a/mid' },
+          high: { model: 'a/high' },
         },
       },
     },
-    currentModelRegistry: modelRegistry,
-    lastExtensionContext: ctx,
-    selectedProfile: 'balanced',
-    routerEnabled: true,
-    lastDecision: undefined,
-    pinnedTierByProfile: {},
-    debugEnabled: false,
-    modelCooldowns,
-  };
-  registerRouterProvider(pi, state, {
-    persistState: () => {},
-    updateStatus: () => {},
-    requestContextCompaction: () => {},
+    registry,
+    {
+      lastDecision: makeDecision({ tier: 'low', targetProvider: 'a', targetModelId: 'low', targetLabel: 'a/low' }),
+      modelCooldowns: new Map([['a/low', Date.now() + 60_000]]),
+    },
+  );
+
+  const route = await routeRouterRequest(makeRequest({ reason: 'direct' }), undefined, state, noopActions);
+
+  // Ascending escalation (low -> medium -> high); the old order would have picked high.
+  assert.equal(route.model.id, 'mid');
+});
+
+test('a direct request falls back to a benched model when nothing else can serve it', async () => {
+  const registry = makeRegistry([makeModel('a', 'low')]);
+  const state = makeState({ profiles: { balanced: { medium: { model: 'a/low' } } } }, registry, {
+    lastDecision: makeDecision({ tier: 'medium', targetProvider: 'a', targetModelId: 'low', targetLabel: 'a/low' }),
+    modelCooldowns: new Map([['a/low', Date.now() + 60_000]]),
   });
 
-  const routerRegistration = registered.find((entry) => entry.name === 'router');
-  assert.ok(routerRegistration?.config.models?.[0]);
-  const routerModel = routerRegistration.config.models[0];
-  ctx.model = { provider: 'router', id: routerModel.id };
-  const context = { messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }], timestamp: Date.now() }] };
+  const route = await routeRouterRequest(makeRequest({ reason: 'direct' }), undefined, state, noopActions);
 
-  await consume(routerRegistration.config.streamSimple(routerModel, context, {}));
-  // Each failed model gets exactly one attempt — no same-model retry before the fallback.
-  assert.deepEqual(calls, ['provider-a/model-a', 'provider-a/model-a-2', 'provider-b/model-b']);
-  assert.ok(
-    notifications.some((message) => message.includes('Failed to reach model provider-a/model-a')),
-    notifications.join(' | '),
+  assert.equal(route.model.id, 'low');
+});
+
+test('a direct request rejects when no configured model is resolvable', async () => {
+  const registry = makeRegistry([]);
+  const state = makeState(balancedConfig({ medium: 'a/missing' }), registry);
+
+  await assert.rejects(
+    () => routeRouterRequest(makeRequest({ reason: 'direct' }), undefined, state, noopActions),
+    /no routed model with configured credentials/,
   );
 });
 
-test("the logical model advertises the union of its targets' thinking levels (incl. max)", () => {
-  // Mirrors the glm profile: every tier routes to the same model whose catalog
-  // entry declares max, so the logical model must offer it too — otherwise pi
-  // clamps setThinkingLevel('max') back to 'high'.
-  const glm = {
-    ...makeModel('opencode-go', 'glm-5.3-flash'),
-    reasoning: true,
-    thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
-  };
-  const modelRegistry = {
-    find: (provider: string, id: string) => (provider === 'opencode-go' && id === glm.id ? glm : undefined),
-  };
-  const registered: Array<{
-    name: string;
-    config: { models?: Array<{ id: string; thinkingLevelMap?: Record<string, string | null> }> };
-  }> = [];
-  registerRouterProvider(
-    { registerProvider: (name, config) => registered.push({ name, config }), setThinkingLevel: () => {} },
+test('a malformed persisted tier is sanitized instead of crashing routing', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary' }), registry);
+  const malformed = {
+    pinByProfile: { balanced: 'ultra' },
+    lastDecision: { ...makeDecision(), tier: 'ultra' },
+  } as unknown as VirtualRouterState;
+
+  const route = await routeRouterRequest(makeRequest({ state: malformed }), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'primary');
+  assert.equal(route.state?.lastDecision?.tier, 'medium');
+});
+
+test('a pin set before a retry wins over retry stickiness', async () => {
+  const registry = makeRegistry([makeModel('a', 'deep'), makeModel('a', 'primary')]);
+  const state = makeState(balancedConfig({ high: 'a/deep', medium: 'a/primary' }), registry, {
+    lastDecision: makeDecision(),
+    pinnedTierByProfile: { balanced: 'high' },
+  });
+
+  const route = await routeRouterRequest(makeRequest({ reason: 'retry' }), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'deep');
+  assert.equal(state.lastDecision?.tier, 'high');
+});
+
+test('a later transcript failure with identical text benches the model again', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
+  const failure = (timestamp: number) => ({
+    messages: [userMessage(), assistantError('a', 'primary', 'HTTP 500 internal server error', timestamp)],
+  });
+
+  const first = await routeRouterRequest(makeRequest(failure(3)), undefined, state, noopActions);
+  assert.equal(first.model.id, 'backup');
+  state.modelCooldowns.clear();
+
+  const second = await routeRouterRequest(makeRequest(failure(99)), undefined, state, noopActions);
+  assert.equal(second.model.id, 'backup');
+  assert.equal(state.modelCooldowns.has('a/primary'), true);
+});
+
+test('the Google lock rejects when the locked model is unavailable', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary')]);
+  const remembered = makeDecision({
+    targetProvider: 'google',
+    targetModelId: 'gemini',
+    targetLabel: 'google/gemini',
+    thinking: 'high',
+  });
+  const state = makeState(balancedConfig({ medium: 'a/primary' }), registry, { lastDecision: remembered });
+
+  await assert.rejects(
+    () =>
+      routeRouterRequest(
+        makeRequest({ reason: 'continuation', messages: [userMessage(), toolResultMessage()] }),
+        undefined,
+        state,
+        noopActions,
+      ),
+    /requires google\/gemini, which is unavailable/,
+  );
+});
+
+test('an image in a tool result still restricts routing to vision models', async () => {
+  const registry = makeRegistry([makeModel('a', 'text-only', { input: ['text'] }), makeModel('b', 'vision')]);
+  const state = makeState(balancedConfig({ medium: 'a/text-only', fallbacks: ['b/vision'] }), registry);
+
+  const route = await routeRouterRequest(
+    makeRequest({ messages: [userMessage(), imageToolResult()] }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(route.model.id, 'vision');
+});
+
+test('pins stay independent per profile', async () => {
+  const registry = makeRegistry([makeModel('a', 'large'), makeModel('b', 'cheap')]);
+  const state = makeState(
     {
-      lastLoadedModelKeys: '',
-      currentConfig: {
-        profiles: {
-          glm: {
-            high: { model: 'opencode-go/glm-5.3-flash', thinking: 'max' },
-            medium: { model: 'opencode-go/glm-5.3-flash', thinking: 'high' },
-            low: { model: 'opencode-go/glm-5.3-flash', thinking: 'high' },
-          },
-        },
+      profiles: {
+        balanced: { high: { model: 'a/large' }, medium: { model: 'b/cheap' } },
+        cheap: { low: { model: 'b/cheap' } },
       },
-      currentModelRegistry: modelRegistry,
-      lastExtensionContext: undefined,
-      selectedProfile: 'glm',
-      routerEnabled: true,
-      lastDecision: undefined,
-      pinnedTierByProfile: {},
-      debugEnabled: false,
-      modelCooldowns: new Map(),
     },
-    { persistState: () => {}, updateStatus: () => {}, requestContextCompaction: () => false },
+    registry,
+    { pinnedTierByProfile: { cheap: 'low' } },
   );
 
-  const logicalModel = registered[0]?.config.models?.[0];
-  assert.ok(logicalModel);
-  // Mirrors the raw glm-5.3-flash surface exactly: explicit catalog entries win
-  // (off/xhigh nulled out), missing base levels default to on, max stays offered.
-  assert.deepEqual(logicalModel.thinkingLevelMap, {
-    off: null,
-    minimal: 'minimal',
-    low: 'low',
-    medium: 'medium',
-    high: 'high',
-    xhigh: null,
-    max: 'max',
-  });
-  // What pi's picker actually consumes from this map: max must be offered, not
-  // clamped away the way it was before the union existed.
-  assert.ok(getSupportedThinkingLevels(logicalModel as unknown as Model<Api>).includes('max'));
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  // The cheap profile's pin must not leak into balanced.
+  assert.equal(route.model.id, 'cheap');
+  assert.equal(state.lastDecision?.tier, 'medium');
 });
 
-test('the logical model unions the thinking maps of every target in the profile', () => {
-  const iet = { ...makeModel('provider-a', 'iet'), reasoning: true, thinkingLevelMap: { low: 'low', high: 'high' } };
-  const nova = { ...makeModel('provider-b', 'nova'), reasoning: true, thinkingLevelMap: { high: null, max: 'max' } };
-  const modelRegistry = {
-    find: (provider: string, id: string) => (provider === 'provider-a' ? iet : provider === 'provider-b' ? nova : undefined),
-  };
-  const registered: Array<{
-    name: string;
-    config: { models?: Array<{ id: string; thinkingLevelMap?: Record<string, string | null> }> };
-  }> = [];
-  registerRouterProvider(
-    { registerProvider: (name, config) => registered.push({ name, config }), setThinkingLevel: () => {} },
-    {
-      lastLoadedModelKeys: '',
-      currentConfig: {
-        profiles: { stacked: { medium: { model: 'provider-a/iet', fallbacks: ['provider-b/nova'] } } },
-      },
-      currentModelRegistry: modelRegistry,
-      lastExtensionContext: undefined,
-      selectedProfile: 'stacked',
-      routerEnabled: true,
-      lastDecision: undefined,
-      pinnedTierByProfile: {},
-      debugEnabled: false,
-      modelCooldowns: new Map(),
-    },
-    { persistState: () => {}, updateStatus: () => {}, requestContextCompaction: () => false },
-  );
-
-  const logicalModel = registered[0]?.config.models?.[0];
-  assert.ok(logicalModel);
-  // The tier model's high survives despite the fallback nulling it, and the
-  // fallback's max is offered even though the tier model lacks it.
-  assert.deepEqual(logicalModel.thinkingLevelMap, {
-    off: 'off',
-    minimal: 'minimal',
-    low: 'low',
-    medium: 'medium',
-    high: 'high',
-    xhigh: null,
-    max: 'max',
+test('a direct request prefers the pinned tier over the remembered tier', async () => {
+  const registry = makeRegistry([makeModel('a', 'large'), makeModel('a', 'primary')]);
+  const state = makeState(balancedConfig({ high: 'a/large', medium: 'a/primary' }), registry, {
+    lastDecision: makeDecision(),
+    pinnedTierByProfile: { balanced: 'high' },
   });
-});
 
-test('registration without a registry yields the fallback capacities and no thinking map', () => {
-  const registered: Array<{
-    name: string;
-    config: {
-      models?: Array<{
-        id: string;
-        reasoning: boolean;
-        thinkingLevelMap?: Record<string, string | null>;
-        contextWindow: number;
-        maxTokens: number;
-      }>;
-    };
-  }> = [];
-  registerRouterProvider(
-    { registerProvider: (name, config) => registered.push({ name, config }), setThinkingLevel: () => {} },
-    {
-      lastLoadedModelKeys: '',
-      currentConfig: { profiles: { glm: { high: { model: 'opencode-go/glm-5.3-flash', thinking: 'max' } } } },
-      currentModelRegistry: undefined,
-      lastExtensionContext: undefined,
-      selectedProfile: 'glm',
-      routerEnabled: true,
-      lastDecision: undefined,
-      pinnedTierByProfile: {},
-      debugEnabled: false,
-      modelCooldowns: new Map(),
-    },
-    { persistState: () => {}, updateStatus: () => {}, requestContextCompaction: () => false },
-  );
+  const route = await routeRouterRequest(makeRequest({ reason: 'direct' }), undefined, state, noopActions);
 
-  const logicalModel = registered[0]?.config.models?.[0];
-  assert.ok(logicalModel);
-  assert.equal(logicalModel.reasoning, false);
-  assert.equal(logicalModel.thinkingLevelMap, undefined);
-  assert.equal(logicalModel.contextWindow, 1_000_000);
-  assert.equal(logicalModel.maxTokens, 120_000);
+  assert.equal(route.model.id, 'large');
 });

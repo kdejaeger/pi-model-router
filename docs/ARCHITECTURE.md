@@ -1,56 +1,62 @@
 # Architecture: Pi Model Router Extension
 
-The `pi-model-router` registers a custom logical provider (`router`) that exposes "profiles" as models (e.g., `router/balanced`). For every turn, the router selects an underlying concrete model based on task complexity and conversation context.
+The `pi-model-router` registers each configured profile as a **pi virtual model** (`router/balanced`, `router/cheap`, …). Selection stays on the virtual model while pi dispatches each request to a concrete physical model chosen by `route(request, ctx)`. The virtual model is never sent to a provider.
 
-> For the full decision-pipeline reference (context controls, fallback chains, image-aware escalation, Google thinking tool continuation, context thresholds and auto-compaction, and thinking control), see [How Routing Works](../README.md#how-routing-works) in the README.
+Virtual models are pi's native mechanism for this, and they give the router for free what a delegating provider has to reimplement: replay safety (assistant messages name the physical model), per-model `/session` cost, pre-request compaction against the routed model's window, retries that can change model, and branch-scoped state.
+
+> For the decision pipeline, fallback/cooldown rules and compaction policy, see [How Routing Works](../README.md#how-routing-works) in the README.
 
 ## Module Architecture
 
 The extension is modularized for maintainability:
 
-- **`extensions/index.ts`**: Orchestrator. Manages state, hooks into `pi` events, and wires modules together.
-- **`extensions/provider.ts`**: Implements the `router` provider, delegation/retry loop, model-slug cooldown checks, and context fallback/compaction marking.
-- **`extensions/routing.ts`**: Core decision logic, classifier, gating, and classifier-slug cooldown handling.
+- **`extensions/index.ts`**: Orchestrator. Manages state, hooks into `pi` events, registers the virtual models, and wires modules together.
+- **`extensions/provider.ts`**: Virtual-model definitions and `route()` — tier selection, failure handling, cooldown checks, image filtering and thinking clamping.
+- **`extensions/routing.ts`**: Core decision logic, classifier, and gating.
 - **`extensions/config.ts`**: Loads, merges, and normalizes the JSON configuration.
 - **`extensions/commands.ts`**: Registers all `/router` subcommands and their autocompletions.
-- **`extensions/ui.ts`**: Manages the status line and the optional state widget.
-- **`extensions/state.ts`**: Handles session-persisted state and snapshots.
-- **`extensions/failover.ts`**: Parses rate-limit failures, computes bounded retry cooldowns, and tracks suspended model slugs.
-- **`extensions/compaction.ts`**: Defers and awaits one deferred Pi compaction at the settled-session boundary.
+- **`extensions/ui.ts`**: Manages the status line.
+- **`extensions/state.ts`**: Reads router state from pi's `pi.virtual-model-state` session entries.
+- **`extensions/failover.ts`**: Classifies failures, computes bounded cooldowns, and tracks suspended model slugs.
+- **`extensions/compaction.ts`**: Percentage-based proactive compaction policy at the settled-session boundary.
 - **`extensions/types.ts`**: Centralized interface and type definitions.
 
 ### Data Flow
 
 ```
-session_start / model_select / turn_end (index.ts)
-      pi runtime calls router provider on turn
+session_start / session_tree / model_select / turn_start / agent_settled (index.ts)
+      pi runtime calls route() before every request
             │
             ▼
-      provider.ts streamSimple
+      provider.ts routeRouterRequest
             │
+            ├─→ direct request (compaction summary, extension call)
+            │     └─ reuse the remembered tier, never classify, never mutate persisted state
             ├─→ Google lock → preserve exact model for tool continuation
+            ├─→ retry → keep the remembered tier and skip/bench the failed model
             ├─→ routing.ts
-            ├─→ Classifier gating (only when classifierModels configured):
+            ├─→ Classifier gating (only when classifierModels is configured):
             │     ├─ New user message? → run classifier (final say)
-            │     ├─ Tool cont ≥ confInitN (first crossing)? → run once
-            │     ├─ Consecutive failures ≥ confFailN? → run (crisis)
-            │     ├─ Cont crosses new interval bucket? → run (periodic)
-            │     └─ Otherwise → reuse previous decision
+            │     ├─ Tool count ≥ classifierRunOnceAfterToolCount? → run once
+            │     ├─ Consecutive tool failures ≥ classifierRunAfterToolFailures? → run
+            │     ├─ Tool count crosses a classifierInterval bucket? → run
+            │     └─ Otherwise → reuse the previous decision
             │
-            ├─→ Post-route corrections (image escalation)
-            ├─→ Model-slug cooldown check
-            ├─→ Context threshold check/response-full detection (mark settled compaction when needed)
-            ├─→ Delegate to target model
-            └─→ Fallback chain on failure (suspend slug on rate limit)
+            ├─→ Image filter, model-slug cooldown check, credential check
+            ├─→ Thinking level resolved from the tier, clamped to the target, mirrored into pi
+            ├─→ Return { model, thinkingLevel, state }
             │
             ▼
-      ui.ts (update status line + widget)
-      state.ts (persist decision, history)
-      compaction.ts (await pending compaction after agent_settled)
+      before_provider_headers adds the static OpenRouter + OpenCode attribution headers
+      (OpenCode Go requires x-opencode-session) on every request; the hook has no provider
+      identity, and other providers ignore unknown headers. before_provider_request adds
+      the OpenRouter body session_id only for an agent request routed to OpenRouter.
 
-      session_start / model_select / turn_end (index.ts)
-        restore, validate, or reassert the router model;
-        agent_settled drains deferred compaction.
+      pi dispatches to the physical model (providers, retries, compaction are pi's)
+      ui.ts (update status line)
+      state.ts (branch state read back on session_start)
+
+      agent_settled → percentage-based proactive compaction (compaction.ts)
 ```
 
 ## Config Merging Order
@@ -70,41 +76,38 @@ Project config values override global values, which override built-in defaults. 
 
 ### Why Two Config Locations?
 
-- **Global config** (`~/.pi/agent/model-router.json`) lets you set cross-project defaults — profile definitions, classifier preferences, and context thresholds you want everywhere.
+- **Global config** (`~/.pi/agent/model-router.json`) lets you set cross-project defaults — profile definitions, classifier preferences, and compaction thresholds you want everywhere.
 - **Project config** (`.pi/model-router.json`) lets you override per-project — different profile choices, tighter context budgets, or debug flags for development.
-
-This is handled by `extensions/config.ts`, which normalizes and validates the merged result.
 
 ### Config Validation
 
-On reload/startup, the config system validates:
+On reload/startup, `extensions/config.ts` validates the merged result and reports warnings in the UI:
 
 - Profile model refs are in `provider/model` format
 - Thinking levels are valid (`off` → `max`)
-- `defaultContextThresholdPercent` is positive
-- `contextThresholdPercentOverrides` keys match known models (unknown keys produce a warning on provider registration)
+- `defaultContextThresholdPercent` is a percentage between 1 and 100
+- `contextThresholdPercentOverrides` keys are canonical model refs with percentages between 1 and 100; keys that name no loaded model are reported as a config warning
 
 ## State & Persistence
 
-Router state is persisted using `pi.appendEntry` with a custom type `router-state`. This allows the router to:
+Pi stores the state a virtual model returns from `route()` as a `pi.virtual-model-state` custom entry on the session branch, and passes it back as `request.state`. The router also appends the same entry type when `/router` commands change something outside a request (pins, debug mode, last non-router model). This allows the router to:
 
-- Restore the active profile and pins across agent relaunches.
-- Maintain independent pins and state for different conversation branches via `sessionManager.getBranch()`.
-- Maintains session state across restarts.
+- Restore pins, debug mode and the last decision across agent relaunches.
+- Maintain independent state for different conversation branches via `sessionManager.getBranch()`.
+- Stay correct through forks, `/tree` navigation and compaction, because the state lives on the branch.
 
 ### Persisted Fields
 
 | Field                 | Type                         | Description                                |
 | --------------------- | ---------------------------- | ------------------------------------------ |
-| `selectedProfile`     | `string`                     | Active profile name                        |
-| `pinnedTierByProfile` | `Record<string, RouterTier>` | Manual tier pins per profile               |
-| `debugEnabled`        | `boolean`                    | Debug mode state                           |
+| `pinByProfile`        | `Record<string, RouterTier>` | Manual tier pins per profile               |
 | `lastDecision`        | `RoutingDecision`            | Most recent routing decision               |
+| `debugEnabled`        | `boolean`                    | Debug mode state                           |
 | `lastNonRouterModel`  | `string`                     | Last model used before switching to router |
 
-> **Branch safety**: Because state is saved via `pi.appendEntry`, each conversation branch gets its own independent state. Switching branches restores the pins and state that were active on that branch.
+> **Branch safety**: state is stored per branch, so switching branches restores the pins and decision that were active on that branch. `session_tree` re-reads the branch state for the same reason.
 >
-> **Not persisted**: rate-limit cooldowns (`modelCooldowns`) are intentionally in-memory, per-process state — short-lived by nature (60s default, up to 24h when the provider advertises a retry delay), shared across branches, reset on restart.
+> **Not persisted**: model cooldowns (`modelCooldowns`) are intentionally in-memory, per-process state — short-lived, shared across branches, and reset on restart.
 
 ### Debug Mode
 

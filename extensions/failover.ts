@@ -1,26 +1,36 @@
-import type { FetchFunction } from '@earendil-works/pi-ai';
-
-export const DEFAULT_MODEL_COOLDOWN_MS = 60_000;
+export const DEFAULT_MODEL_COOLDOWN_MS = 5 * 60_000;
 /** Upper bound for a single suspension so multi-day quota windows cannot bench a model for the rest of a long-lived session. */
 export const MAX_MODEL_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+/** Cooldown after a transient provider/transport failure (5xx, timeouts, dropped connections). */
+export const TRANSIENT_FAILURE_COOLDOWN_MS = DEFAULT_MODEL_COOLDOWN_MS;
+/** Cooldown after a credential/model failure that a retry cannot fix (401/403/404, missing model). */
+export const AUTH_FAILURE_COOLDOWN_MS = 10 * 60_000;
 
 const getErrorText = (error: unknown): string => (error instanceof Error ? error.message : String(error ?? ''));
 
 export const isRateLimitError = (error: unknown): boolean =>
   /\b429\b|rate[\s_-]*limit|too many requests|throttl|quota|usage[\s_-]*limit|out of budget|billing/i.test(getErrorText(error));
 
+export type FailureKind = 'rate-limit' | 'transient' | 'auth' | 'context-overflow' | 'unknown';
+
+const CONTEXT_OVERFLOW_PATTERN =
+  /context[\s_-]*(?:length|window)|too many tokens|prompt is too long|maximum context|input is too long/i;
+const TRANSIENT_PATTERN =
+  /\b5\d{2}\b|timeout|timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|network error|overloaded/i;
+const AUTH_PATTERN = /\b(?:401|403|404)\b|unauthorized|forbidden|not found|no such model|model .* does not exist/i;
+
 /**
- * Parses an HTTP `retry-after` response header (delay-seconds or HTTP-date) into milliseconds.
- * Returns undefined when the value is absent or unparseable.
+ * What a failure says about the model's fitness for the next request. Only
+ * rate-limit, transient and auth failures justify benching a model; a context
+ * overflow means the transcript is too big, and an unknown error is retried as-is.
  */
-export const parseRetryAfterHeader = (value: string | null | undefined, now: number = Date.now()): number | undefined => {
-  const trimmed = value?.trim();
-  if (!trimmed) return undefined;
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds * 1000));
-  const dateMs = Date.parse(trimmed);
-  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - now);
-  return undefined;
+export const classifyFailure = (error: unknown): FailureKind => {
+  const text = getErrorText(error);
+  if (CONTEXT_OVERFLOW_PATTERN.test(text)) return 'context-overflow';
+  if (isRateLimitError(error)) return 'rate-limit';
+  if (AUTH_PATTERN.test(text)) return 'auth';
+  if (TRANSIENT_PATTERN.test(text)) return 'transient';
+  return 'unknown';
 };
 
 const RETRY_PHRASE_PATTERN =
@@ -79,25 +89,44 @@ export const getRateLimitCooldownMs = (error: unknown, defaultCooldownMs = DEFAU
 };
 
 export interface SuspendModelOptions {
-  /** Cooldown observed from a 429 `retry-after` response header; takes precedence over error-text parsing. */
-  retryAfterMs?: number;
   now?: number;
 }
 
+/** Cooldown a failure justifies, or 0 when the model should stay in rotation. */
+const cooldownMsForFailure = (error: unknown): number => {
+  switch (classifyFailure(error)) {
+    case 'rate-limit':
+      return getRateLimitCooldownMs(error);
+    case 'transient':
+      return TRANSIENT_FAILURE_COOLDOWN_MS;
+    case 'auth':
+      return AUTH_FAILURE_COOLDOWN_MS;
+    default:
+      return 0;
+  }
+};
+
+/**
+ * Bench a model slug until a failure's cooldown expires. Returns the suspension in
+ * seconds, or undefined when the failure does not justify one.
+ */
 export const suspendModel = (
   cooldowns: Map<string, number>,
   slug: string,
   error: unknown,
   options: SuspendModelOptions = {},
-): number => {
+): number | undefined => {
+  const rawMs = cooldownMsForFailure(error);
+  if (rawMs <= 0) return undefined;
   const now = options.now ?? Date.now();
-  const cooldownMs = Math.min(
-    MAX_MODEL_COOLDOWN_MS,
-    Math.max(1_000, Math.ceil(options.retryAfterMs ?? getRateLimitCooldownMs(error))),
-  );
-  const seconds = Math.ceil(cooldownMs / 1_000);
-  cooldowns.set(slug, now + seconds * 1_000);
-  return seconds;
+  const cooldownMs = Math.min(MAX_MODEL_COOLDOWN_MS, Math.max(1_000, rawMs));
+  const until = now + Math.ceil(cooldownMs / 1_000) * 1_000;
+  // Never shorten a cooldown another failure already recorded: a later, milder error
+  // (e.g. pi's retry of a long quota delay) must not put the model back in rotation early.
+  const existing = cooldowns.get(slug);
+  const effectiveUntil = existing !== undefined && existing > until ? existing : until;
+  cooldowns.set(slug, effectiveUntil);
+  return Math.ceil((effectiveUntil - now) / 1_000);
 };
 
 export const isModelSuspended = (cooldowns: Map<string, number>, slug: string, now = Date.now()): boolean => {
@@ -108,35 +137,4 @@ export const isModelSuspended = (cooldowns: Map<string, number>, slug: string, n
     return false;
   }
   return true;
-};
-
-export interface RetryAfterCapture {
-  /** Fetch wrapper to pass to the delegated request via SimpleStreamOptions.fetch. */
-  fetch: FetchFunction;
-  /** Milliseconds parsed from the most recent 429 `retry-after` header seen by this capture, if any. */
-  getRetryAfterMs: () => number | undefined;
-}
-
-/** pi-ai adapters that throw on a custom fetch; retry-after capture must be skipped for them. */
-const APIS_REJECTING_CUSTOM_FETCH: readonly string[] = ['google-generative-ai', 'google-vertex'];
-
-export const supportsRetryAfterCapture = (api: string | undefined): boolean =>
-  api === undefined || !APIS_REJECTING_CUSTOM_FETCH.includes(api);
-
-/**
- * Wraps the delegated request's fetch so the raw 429 `retry-after` response header can be
- * observed before pi-ai collapses the error into a plain message string (the header is lost
- * on that path). Pair the captured value with `suspendModel`.
- */
-export const createRetryAfterCapture = (baseFetch: FetchFunction = globalThis.fetch): RetryAfterCapture => {
-  let retryAfterMs: number | undefined;
-  const fetch: FetchFunction = async (input, init) => {
-    const response = await baseFetch(input, init);
-    if (response.status === 429) {
-      const parsedMs = parseRetryAfterHeader(response.headers?.get('retry-after'));
-      if (parsedMs !== undefined) retryAfterMs = parsedMs;
-    }
-    return response;
-  };
-  return { fetch, getRetryAfterMs: () => retryAfterMs };
 };
