@@ -44,7 +44,8 @@ session_start / session_tree / model_select / turn_start / agent_settled (index.
             │
             ├─→ Rotate the decided tier's chain so its last-used model leads, then apply the
             │   image, model-slug cooldown and credential filters
-            ├─→ Thinking level resolved from the tier, clamped to the target, mirrored into pi
+            ├─→ Thinking level: the chosen model's own `thinking` or the tier default,
+            │   clamped to the target, mirrored into pi
             ├─→ Return { model, thinkingLevel, state }
             │
             ▼

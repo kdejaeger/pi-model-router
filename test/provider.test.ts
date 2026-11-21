@@ -149,9 +149,9 @@ const makeDecision = (overrides: Partial<RoutingDecision> = {}): RoutingDecision
 const balancedConfig = (models: { high?: string; medium?: string; low?: string; fallbacks?: string[] }): RouterConfig => ({
   profiles: {
     balanced: {
-      ...(models.high ? { high: { model: models.high } } : {}),
-      ...(models.medium ? { medium: { model: models.medium, fallbacks: models.fallbacks } } : {}),
-      ...(models.low ? { low: { model: models.low } } : {}),
+      ...(models.high ? { high: { models: [models.high] } } : {}),
+      ...(models.medium ? { medium: { models: [models.medium, ...(models.fallbacks ?? [])] } } : {}),
+      ...(models.low ? { low: { models: [models.low] } } : {}),
     },
   },
 });
@@ -166,7 +166,7 @@ test('a profile advertises the union of its targets thinking levels, including m
   ]);
   const definition = buildVirtualModelDefinition(
     'balanced',
-    { high: { model: 'b/deep' }, low: { model: 'a/plain' } },
+    { high: { models: [{ model: 'b/deep' }] }, low: { models: [{ model: 'a/plain' }] } },
     asRegistry(registry),
   );
 
@@ -179,8 +179,60 @@ test('a profile advertises the union of its targets thinking levels, including m
 
 test('a non-reasoning-only profile advertises off only', () => {
   const registry = makeRegistry([makeModel('a', 'plain')]);
-  const definition = buildVirtualModelDefinition('balanced', { low: { model: 'a/plain' } }, asRegistry(registry));
+  const definition = buildVirtualModelDefinition('balanced', { low: { models: ['a/plain'] } }, asRegistry(registry));
   assert.deepEqual(definition.thinkingLevels, ['off']);
+});
+
+test('each model in a tier resolves its own thinking level, else the tier default', async () => {
+  const everyLevel = { off: 'off', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' };
+  const deep = () => ({ reasoning: true, thinkingLevelMap: everyLevel });
+  const registry = makeRegistry([
+    makeModel('a', 'primary', deep()),
+    makeModel('b', 'fallback', deep()),
+    makeModel('c', 'inherits', deep()),
+  ]);
+  const config: RouterConfig = {
+    profiles: {
+      balanced: {
+        medium: {
+          thinking: 'medium',
+          models: [{ model: 'a/primary', thinking: 'low' }, { model: 'b/fallback', thinking: 'xhigh' }, 'c/inherits'],
+        },
+      },
+    },
+  };
+
+  // Capture the mirrored level: the footer must show the level actually sent.
+  const synced: string[] = [];
+  const actions: RouterProviderActions = { updateStatus: () => {}, syncThinkingLevel: (level) => synced.push(level) };
+  const routeWithBenched = (benched: string[], reason: 'user' | 'direct' = 'user') =>
+    routeRouterRequest(
+      makeRequest({ reason }),
+      undefined,
+      makeState(config, registry, { modelCooldowns: new Map(benched.map((ref) => [ref, Date.now() + 60_000])) }),
+      actions,
+    );
+
+  const primary = await routeWithBenched([]);
+  assert.equal(primary.model.id, 'primary');
+  assert.equal(primary.thinkingLevel, 'low');
+  assert.equal(primary.state?.lastDecision?.isFallback, false);
+
+  const fallback = await routeWithBenched(['a/primary']);
+  assert.equal(fallback.model.id, 'fallback');
+  assert.equal(fallback.thinkingLevel, 'xhigh');
+  assert.equal(fallback.state?.lastDecision?.isFallback, true);
+
+  const inherited = await routeWithBenched(['a/primary', 'b/fallback']);
+  assert.equal(inherited.model.id, 'inherits');
+  assert.equal(inherited.thinkingLevel, 'medium');
+
+  // Direct requests resolve thinking from the chosen chain entry too, not the tier default.
+  const direct = await routeWithBenched(['a/primary'], 'direct');
+  assert.equal(direct.model.id, 'fallback');
+  assert.equal(direct.thinkingLevel, 'xhigh');
+
+  assert.deepEqual(synced, ['low', 'xhigh', 'medium']);
 });
 
 test('route picks the tier primary and clamps thinking up to what the target supports', async () => {
@@ -534,9 +586,9 @@ test('a direct request skips a benched low tier and escalates to the next tier',
     {
       profiles: {
         balanced: {
-          low: { model: 'a/low' },
-          medium: { model: 'a/mid' },
-          high: { model: 'a/high' },
+          low: { models: ['a/low'] },
+          medium: { models: ['a/mid'] },
+          high: { models: ['a/high'] },
         },
       },
     },
@@ -555,7 +607,7 @@ test('a direct request skips a benched low tier and escalates to the next tier',
 
 test('a direct request falls back to a benched model when nothing else can serve it', async () => {
   const registry = makeRegistry([makeModel('a', 'low')]);
-  const state = makeState({ profiles: { balanced: { medium: { model: 'a/low' } } } }, registry, {
+  const state = makeState({ profiles: { balanced: { medium: { models: ['a/low'] } } } }, registry, {
     lastDecision: makeDecision({ tier: 'medium', targetProvider: 'a', targetModelId: 'low', targetLabel: 'a/low' }),
     modelCooldowns: new Map([['a/low', Date.now() + 60_000]]),
   });
@@ -659,8 +711,8 @@ test('pins stay independent per profile', async () => {
   const state = makeState(
     {
       profiles: {
-        balanced: { high: { model: 'a/large' }, medium: { model: 'b/cheap' } },
-        cheap: { low: { model: 'b/cheap' } },
+        balanced: { high: { models: ['a/large'] }, medium: { models: ['b/cheap'] } },
+        cheap: { low: { models: ['b/cheap'] } },
       },
     },
     registry,

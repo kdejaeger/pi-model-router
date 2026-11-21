@@ -4,10 +4,23 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 export type RouterTier = 'high' | 'medium' | 'low';
 export type RouterPinByProfile = Partial<Record<string, RouterTier>>;
 
-export interface RoutedTierConfig {
+export interface TierModelConfig {
   model: string;
+  /** Overrides the tier's thinking level for this model. */
   thinking?: ThinkingLevel;
-  fallbacks?: string[];
+}
+
+/**
+ * A tier candidate, as written in the config file: a bare ref is shorthand for
+ * `{ model: ref }` and inherits the tier's thinking level.
+ */
+export type TierModelEntry = TierModelConfig | string;
+
+export interface RoutedTierConfig {
+  /** Thinking level for every model in the tier that does not set its own. */
+  thinking?: ThinkingLevel;
+  /** Ordered candidates: the first serves the tier, the rest are fallbacks. */
+  models: TierModelEntry[];
 }
 
 export interface RouterProfile {

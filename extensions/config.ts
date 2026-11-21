@@ -11,6 +11,8 @@ import type {
   ConfigLoadResult,
   ParsedConfigFile,
   RouterTier,
+  TierModelConfig,
+  TierModelEntry,
 } from './types';
 
 export const ROUTER_TIERS = ['high', 'medium', 'low'] as const;
@@ -66,10 +68,12 @@ const parseConfigFile = (path: string): ParsedConfigFile => {
   }
 };
 
-const mergeTier = (existing?: RoutedTierConfig, next?: Partial<RoutedTierConfig>): RoutedTierConfig | undefined => {
-  if (!next) return existing;
-  if (!existing) return next?.model ? (next as RoutedTierConfig) : undefined;
-  return { ...existing, ...next };
+/** Merge raw tier objects; shape validation happens in `normalizeConfig`. */
+const mergeTier = (existing: unknown, next: unknown): RoutedTierConfig | undefined => {
+  // `normalizeTierConfig` treats these as untrusted; the cast only satisfies the profile shape.
+  if (!isObjectRecord(next)) return isObjectRecord(existing) ? (existing as unknown as RoutedTierConfig) : undefined;
+  if (!isObjectRecord(existing)) return next as unknown as RoutedTierConfig;
+  return { ...existing, ...next } as unknown as RoutedTierConfig;
 };
 
 const mergeConfig = (base: RouterConfig, override: Partial<RouterConfig>): RouterConfig => {
@@ -126,6 +130,26 @@ export const resolveModelFromRef = (
   }
 };
 
+export const tierModelRef = (entry: TierModelEntry): string => (typeof entry === 'string' ? entry : entry.model);
+
+/** The entry's own thinking level; a bare string has none and inherits the tier default. */
+export const tierModelThinking = (entry: TierModelEntry | undefined): ThinkingLevel | undefined =>
+  typeof entry === 'object' ? entry.thinking : undefined;
+
+/**
+ * The thinking level for one candidate: the model's own level wins, then the tier default,
+ * then whatever the caller had before. Shared so the routing decision and the routed
+ * request cannot drift apart.
+ */
+export const resolveTierThinking = (
+  tierConfig: RoutedTierConfig | undefined,
+  modelRef: string,
+  fallback: ThinkingLevel,
+): ThinkingLevel => {
+  const entry = tierConfig?.models.find((candidate) => tierModelRef(candidate) === modelRef);
+  return tierModelThinking(entry) ?? tierConfig?.thinking ?? fallback;
+};
+
 const normalizeTierConfig = (
   value: unknown,
   profileName: string,
@@ -136,19 +160,10 @@ const normalizeTierConfig = (
     return undefined;
   }
 
-  const model = typeof value.model === 'string' ? value.model.trim() : '';
-  if (!model) {
-    warnings.push(`Profile "${profileName}" ${tier} tier is missing a model. Tier disabled.`);
-    return undefined;
-  }
-
-  try {
-    parseCanonicalModelRef(model);
-  } catch (error) {
+  if (value.model !== undefined || value.fallbacks !== undefined) {
     warnings.push(
-      `Profile "${profileName}" ${tier} tier: ${error instanceof Error ? error.message : String(error)} Tier disabled.`,
+      `Profile "${profileName}" ${tier} tier uses "model"/"fallbacks", which were replaced by a "models" array. The old keys are ignored.`,
     );
-    return undefined;
   }
 
   const thinking = isThinkingLevel(value.thinking) ? value.thinking : 'medium';
@@ -156,25 +171,57 @@ const normalizeTierConfig = (
     warnings.push(`Profile "${profileName}" ${tier} tier has invalid thinking level. Defaulting to medium.`);
   }
 
-  let fallbacks: string[] | undefined;
-  if (Array.isArray(value.fallbacks)) {
-    fallbacks = [];
-    for (const rawFB of value.fallbacks) {
-      if (typeof rawFB !== 'string') continue;
-      const trimmedFB = rawFB.trim();
-      if (!trimmedFB) continue;
-      try {
-        parseCanonicalModelRef(trimmedFB);
-        fallbacks.push(trimmedFB);
-      } catch (error) {
-        warnings.push(
-          `Invalid fallback model "${rawFB}" in profile "${profileName}" ${tier} tier: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+  if (!Array.isArray(value.models)) {
+    warnings.push(`Profile "${profileName}" ${tier} tier is missing a "models" array. Tier disabled.`);
+    return undefined;
   }
 
-  return { model, thinking, fallbacks };
+  const models: TierModelConfig[] = [];
+  for (const rawEntry of value.models) {
+    // Normalize the two accepted entry forms into the same pair before validating either.
+    let rawModel: unknown;
+    let rawThinking: unknown;
+    if (typeof rawEntry === 'string') {
+      rawModel = rawEntry;
+    } else if (isObjectRecord(rawEntry)) {
+      rawModel = rawEntry.model;
+      rawThinking = rawEntry.thinking;
+    } else {
+      warnings.push(`Ignored entry in profile "${profileName}" ${tier} tier: expected a model ref or an object with one.`);
+      continue;
+    }
+
+    const model = typeof rawModel === 'string' ? rawModel.trim() : '';
+    if (!model) {
+      warnings.push(`Ignored entry in profile "${profileName}" ${tier} tier: missing a "model" string.`);
+      continue;
+    }
+    try {
+      parseCanonicalModelRef(model);
+    } catch (error) {
+      warnings.push(
+        `Profile "${profileName}" ${tier} tier: ${error instanceof Error ? error.message : String(error)} Entry skipped.`,
+      );
+      continue;
+    }
+    if (models.some((existing) => existing.model === model)) {
+      warnings.push(`Profile "${profileName}" ${tier} tier lists "${model}" more than once. Keeping the first entry.`);
+      continue;
+    }
+    if (rawThinking !== undefined && !isThinkingLevel(rawThinking)) {
+      warnings.push(
+        `Profile "${profileName}" ${tier} tier has invalid thinking level ${JSON.stringify(rawThinking)} for "${model}". Using the tier default.`,
+      );
+    }
+    models.push(isThinkingLevel(rawThinking) ? { model, thinking: rawThinking } : { model });
+  }
+
+  if (models.length === 0) {
+    warnings.push(`Profile "${profileName}" ${tier} tier has no valid models. Tier disabled.`);
+    return undefined;
+  }
+
+  return { thinking, models };
 };
 
 const normalizeConfig = (raw: RouterConfig): ConfigLoadResult => {

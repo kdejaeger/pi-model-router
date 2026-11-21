@@ -24,7 +24,15 @@ import type {
   RoutedTierConfig,
   VirtualRouterState,
 } from './types';
-import { parseCanonicalModelRef, profileNames, resolveModelFromRef, ROUTER_TIERS, THINKING_LEVELS } from './config';
+import {
+  parseCanonicalModelRef,
+  profileNames,
+  resolveModelFromRef,
+  ROUTER_TIERS,
+  resolveTierThinking,
+  THINKING_LEVELS,
+  tierModelRef,
+} from './config';
 import { buildRoutingDecision, countToolResultsSinceLastUserPrompt, runClassifier, shouldRunClassifier } from './routing';
 import { ROUTER_PROVIDER, sanitizeRouterState } from './state';
 import { formatDecision, formatDuration } from './ui';
@@ -38,10 +46,15 @@ import { classifyFailure, isModelSuspended, suspendModel } from './failover';
  * tier may use.
  */
 const getTierChain = (tierConfig: RoutedTierConfig | undefined, lastUsed?: string): string[] => {
-  const chain = tierConfig ? [...new Set([tierConfig.model, ...(tierConfig.fallbacks ?? [])])] : [];
+  const chain = tierConfig ? [...new Set(tierConfig.models.map(tierModelRef))] : [];
   const position = lastUsed ? chain.indexOf(lastUsed) : -1;
   if (position <= 0) return chain;
   return [...chain.slice(position), ...chain.slice(0, position)];
+};
+
+const primaryRefOf = (tierConfig: RoutedTierConfig | undefined): string | undefined => {
+  const primary = tierConfig?.models[0];
+  return primary === undefined ? undefined : tierModelRef(primary);
 };
 
 const hasRecentImage = (context: Context): boolean => {
@@ -153,7 +166,7 @@ export const routeRouterRequest = async (
           const model = resolve(ref);
           if (!model || !hasCredentials(model)) continue;
           if (imageAttached && !model.input.includes('image')) continue;
-          return { model, tier };
+          return { model, tier, modelRef: ref };
         }
       }
       return undefined;
@@ -165,7 +178,7 @@ export const routeRouterRequest = async (
     }
     return {
       model: chosen.model,
-      thinkingLevel: resolveRouteThinking(chosen.model, profile[chosen.tier]?.thinking ?? chosen.tier),
+      thinkingLevel: resolveRouteThinking(chosen.model, resolveTierThinking(profile[chosen.tier], chosen.modelRef, chosen.tier)),
     };
   }
 
@@ -294,7 +307,10 @@ export const routeRouterRequest = async (
 
   // The classifier picks the tier and the tier owns the thinking level; a manual
   // shift+tab / /thinking level does not override routed requests.
-  const thinking = resolveRouteThinking(chosen.model, profile[chosen.tier]?.thinking ?? decision.thinking);
+  const thinking = resolveRouteThinking(
+    chosen.model,
+    resolveTierThinking(profile[chosen.tier], chosen.modelRef, decision.thinking),
+  );
 
   try {
     actions.syncThinkingLevel(thinking);
@@ -310,7 +326,7 @@ export const routeRouterRequest = async (
     targetModelId,
     targetLabel: chosen.modelRef,
     thinking,
-    isFallback: chosen.modelRef !== profile[chosen.tier]?.model,
+    isFallback: chosen.modelRef !== primaryRefOf(profile[chosen.tier]),
     lastClassifierRunToolCount: freshClassification ? toolResultsCount : decision.lastClassifierRunToolCount,
   };
 

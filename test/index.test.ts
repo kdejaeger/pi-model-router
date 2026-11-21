@@ -42,19 +42,19 @@ const virtualModel = (profileName: string): Model<Api> => makeModel('router', pr
 const CONFIG = {
   profiles: {
     balanced: {
-      high: { model: 'a/large', thinking: 'high' },
-      medium: { model: 'a/primary', thinking: 'medium' },
-      low: { model: 'a/small', thinking: 'low' },
+      high: { thinking: 'high', models: ['a/large'] },
+      medium: { thinking: 'medium', models: ['a/primary'] },
+      low: { thinking: 'low', models: ['a/small'] },
     },
     orx: {
-      high: { model: 'openrouter/vendor/large', thinking: 'high' },
-      medium: { model: 'openrouter/vendor/model', thinking: 'medium' },
-      low: { model: 'openrouter/vendor/small', thinking: 'low' },
+      high: { thinking: 'high', models: ['openrouter/vendor/large'] },
+      medium: { thinking: 'medium', models: ['openrouter/vendor/model'] },
+      low: { thinking: 'low', models: ['openrouter/vendor/small'] },
     },
     oc: {
-      high: { model: 'opencode-go/model', thinking: 'high' },
-      medium: { model: 'opencode-go/model', thinking: 'medium' },
-      low: { model: 'opencode-go/model', thinking: 'low' },
+      high: { thinking: 'high', models: ['opencode-go/model'] },
+      medium: { thinking: 'medium', models: ['opencode-go/model'] },
+      low: { thinking: 'low', models: ['opencode-go/model'] },
     },
   },
   contextThresholdPercentOverrides: { 'a/primary': 10 },

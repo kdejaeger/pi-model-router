@@ -30,11 +30,11 @@ Routing follows a tiered system (`high`, `medium`, `low`) and an ordered decisio
 2. **Google Thinking Lock**: Preserve the exact model/tier when a Google tool-result continuation is detected.
 3. **LLM Classifier (Optional)**: Call `classifierModels` for intent categorization. Has final say unless overridden by a pin. It runs on new user turns and on configured tool-continuation triggers (count, consecutive failures, interval).
 4. **Remembered tier**: Without a classifier decision, reuse the tier of the previous decision; fall back to `medium` when there is none.
-5. **Router-owned thinking**: The tier's `thinking` value is used for the request and mirrored into pi (`pi.setThinkingLevel`) so the footer/picker stay truthful. A manual level (`shift+tab`, `/thinking`) does not override routed requests.
+5. **Router-owned thinking**: The chosen model's own `thinking` wins over the tier's `thinking` default, and that level is mirrored into pi (`pi.setThinkingLevel`) so the footer/picker stay truthful. A manual level (`shift+tab`, `/thinking`) does not override routed requests.
 
 ### Phase 2: Requirement Matching (in `provider.ts`)
 
-The router walks the candidate chain of the chosen tier (primary, then `fallbacks`), escalating to higher tiers only when a tier has no usable model, and skips:
+The router walks the candidate chain of the chosen tier (its `models` array in order, primary first), escalating to higher tiers only when a tier has no usable model, and skips:
 
 1. **Images**: models whose `input` lacks `image` when the recent context contains one.
 2. **Cooldowns**: slugs benched by `failover.ts` (rate limit, transient, auth failures).

@@ -55,111 +55,157 @@ pi -e ./extensions/index.ts
 
 1. **Install** the package (see above).
 
-2. **Create a config file** at `.pi/model-router.json`. Here is an example.
+2. **Create a config file** at `.pi/model-router.json`. This is a complete, working example.
 
 ```json
 {
   "debug": true,
-  "classifierModels": ["openrouter/deepseek/deepseek-v4-flash-0731"],
-  "classifierModelThinking": "xhigh",
+  "classifierModels": [
+    "openrouter/meta/muse-ember",
+    "opencode-go/glm-5.3-flash",
+    "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    "openai-codex/gpt-6-luna"
+  ],
+  "classifierModelThinking": "high",
   "defaultContextThresholdPercent": 80,
   "contextThresholdPercentOverrides": {
-    "opencode-go/deepseek-v4-flash": 60,
-    "openrouter/deepseek/deepseek-v4-flash-0731": 60,
-    "openrouter/deepseek/deepseek-v4-flash-vision-exp": 60,
-    "openrouter/deepseek/deepseek-v4-pro": 50,
-
+    "opencode-go/deepseek-v4.1-flash": 50,
+    "openrouter/deepseek/deepseek-v4.1-flash-1017": 50,
     "openrouter/google/gemma-4-31b-it": 50,
-    "openrouter/google/gemini-3.7-flash": 80,
     "openrouter/google/gemini-3.8-flash": 80,
-    "openrouter/google/gemini-3.1-pro-preview": 18,
-
     "opencode-go/qwen3.8-flash": 80,
-
     "openrouter/moonshotai/kimi-k2.6": 70,
     "openrouter/moonshotai/kimi-k2.7-code": 60,
     "openrouter/moonshotai/kimi-k3": 50,
-
     "opencode-go/minimax-m3": 50,
     "openrouter/minimax/minimax-m3": 50,
-
     "openrouter/z-ai/glm-5.3": 50,
     "openrouter/z-ai/glm-5.3-flash": 50,
     "opencode-go/glm-5.3": 50,
     "opencode-go/glm-5.3-flash": 50,
-
-    "openai-codex/gpt-5.4-mini": 60,
-    "openai-codex/gpt-5.5": 60,
     "openai-codex/gpt-5.6-luna": 65,
     "openai-codex/gpt-5.6-terra": 65,
     "openai-codex/gpt-5.6-sol": 65,
-    "openrouter/openai/gpt-5.4-nano": 30,
-
+    "openai-codex/gpt-6-luna": 60,
     "openrouter/anthropic/claude-opus-4.8": 65,
-
-    "openrouter/x-ai/grok-4.6": 50
+    "openrouter/x-ai/grok-4.7": 50,
+    "openrouter/xiaomi/mimo-v2.6-flash": 60,
+    "openrouter/xiaomi/mimo-v2.6-pro": 50,
+    "opencode/muse-ember-1.0": 50,
+    "openrouter/meta/muse-ember": 50
   },
   "profiles": {
     "cheap": {
       "high": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
         "thinking": "max",
-        "fallbacks": ["openrouter/z-ai/glm-5.3-flash", "openai-codex/gpt-5.6-luna"]
+        "models": ["opencode-go/deepseek-v4.1-flash", "openai-codex/gpt-6-luna"]
       },
       "medium": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
         "thinking": "xhigh",
-        "fallbacks": ["openrouter/z-ai/glm-5.3-flash", "openai-codex/gpt-5.6-luna"]
+        "models": ["opencode-go/deepseek-v4.1-flash", "openai-codex/gpt-6-luna"]
       },
       "low": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
         "thinking": "high",
-        "fallbacks": ["opencode-go/qwen3.8-flash", "openrouter/z-ai/glm-5.3-flash"]
+        "models": ["opencode-go/deepseek-v4.1-flash", "opencode-go/qwen3.8-flash"]
       }
     },
     "balanced": {
       "high": {
-        "model": "opencode-go/glm-5.3-flash",
         "thinking": "max",
-        "fallbacks": ["openrouter/z-ai/glm-5.3-flash", "openrouter/google/gemini-3.8-flash"]
+        "models": [
+          {
+            "model": "openrouter/meta/muse-ember",
+            "thinking": "xhigh"
+          },
+          "opencode-go/deepseek-v4.1-flash",
+          {
+            "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "thinking": "high"
+          }
+        ]
       },
       "medium": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
         "thinking": "max",
-        "fallbacks": ["opencode-go/glm-5.3-flash", "openrouter/z-ai/glm-5.3-flash"]
+        "models": [
+          "opencode-go/deepseek-v4.1-flash",
+          {
+            "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "thinking": "high"
+          }
+        ]
       },
       "low": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
         "thinking": "high",
-        "fallbacks": [
-          "opencode-go/glm-5.3-flash",
-          "openrouter/z-ai/glm-5.3-flash",
-          "openai-codex/gpt-5.6-luna",
-          "opencode-go/minimax-m3"
-        ]
+        "models": ["opencode-go/deepseek-v4.1-flash", "openrouter/deepseek/deepseek-v4.1-flash-1017"]
       }
     },
     "expensive": {
       "high": {
-        "model": "openrouter/z-ai/glm-5.3",
         "thinking": "max",
-        "fallbacks": ["openrouter/google/gemini-3.8-flash"]
+        "models": ["openrouter/z-ai/glm-5.3", "openrouter/google/gemini-3.8-flash"]
       },
       "medium": {
-        "model": "openrouter/google/gemini-3.8-flash",
         "thinking": "high",
-        "fallbacks": ["openrouter/x-ai/grok-4.6"]
+        "models": ["openrouter/google/gemini-3.8-flash", "openrouter/x-ai/grok-4.7"]
       },
       "low": {
-        "model": "openrouter/deepseek/deepseek-v4-flash-0731",
-        "thinking": "xhigh",
-        "fallbacks": ["openai-codex/gpt-5.6-luna"]
+        "thinking": "max",
+        "models": ["opencode-go/deepseek-v4.1-flash", "openrouter/deepseek/deepseek-v4.1-flash-1017"]
       }
     },
-    "gpt-5.6": {
-      "high": { "model": "openai/gpt-5.6-sol", "thinking": "medium" },
-      "medium": { "model": "openai/gpt-5.6-terra", "thinking": "high" },
-      "low": { "model": "openai-codex/gpt-5.6-luna", "thinking": "high" }
+    "glm": {
+      "high": {
+        "thinking": "max",
+        "models": ["opencode-go/glm-5.3-flash", "openrouter/z-ai/glm-5.3-flash"]
+      },
+      "medium": {
+        "thinking": "high",
+        "models": ["opencode-go/glm-5.3-flash", "openrouter/z-ai/glm-5.3-flash"]
+      },
+      "low": {
+        "thinking": "high",
+        "models": ["opencode-go/glm-5.3-flash", "openrouter/z-ai/glm-5.3-flash"]
+      }
+    },
+    "deepseek": {
+      "high": {
+        "thinking": "max",
+        "models": [
+          "opencode-go/deepseek-v4.1-flash",
+          {
+            "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "thinking": "high"
+          }
+        ]
+      },
+      "medium": {
+        "thinking": "max",
+        "models": [
+          "opencode-go/deepseek-v4.1-flash",
+          {
+            "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "thinking": "high"
+          }
+        ]
+      },
+      "low": {
+        "thinking": "high",
+        "models": ["opencode-go/deepseek-v4.1-flash", "openrouter/deepseek/deepseek-v4.1-flash-1017"]
+      }
+    },
+    "gpt-6": {
+      "high": {
+        "thinking": "medium",
+        "models": ["openai/gpt-6.2-sol"]
+      },
+      "medium": {
+        "thinking": "high",
+        "models": ["openai/gpt-6.1-terra"]
+      },
+      "low": {
+        "thinking": "max",
+        "models": ["openai-codex/gpt-6-luna"]
+      }
     }
   }
 }
@@ -243,24 +289,34 @@ Filling a context window to 100% before compacting is rarely desirable, and some
 }
 ```
 
-### Fallback Chains
+### Model Chains and Per-Model Thinking
 
-Each tier can define `fallbacks` -- an ordered list of alternative models. When a request fails, pi retries it and the router routes the retry to the next model in the chain, so a failure costs one retry rather than the whole turn.
+A tier lists its candidates in `models`, most preferred first: the first entry serves the tier, the rest are fallbacks. When a request fails, pi retries it and the router routes the retry to the next model in the chain, so a failure costs one retry rather than the whole turn.
 
 ```json
 {
   "profiles": {
     "auto": {
       "high": {
-        "model": "openai/gpt-5.4-pro",
-        "fallbacks": ["anthropic/claude-3-5-sonnet-20241022", "google/gemini-2.5-pro-latest"]
+        "thinking": "high",
+        "models": [
+          { "model": "openai/gpt-5.4-pro", "thinking": "xhigh" },
+          "anthropic/claude-3-5-sonnet-20241022",
+          { "model": "google/gemini-2.5-pro-latest", "thinking": "medium" }
+        ]
       }
     }
   }
 }
 ```
 
-When a fallback is used, `decision.isFallback` is set to `true` and shown in the status. The chosen tier's thinking level applies to every model in that tier; when a model does not support the requested level, the router clamps it with pi-ai's own `clampThinkingLevel` — which searches **upwards first**, so a model that only offers `high` gets `high` rather than being silently dumbed down to `off`.
+The tier's `thinking` is the default for every model in it. An entry's own `thinking` overrides that default for that model only, so a cheaper fallback can think less than the primary without a separate tier. In the example above, `gpt-5.4-pro` requests `xhigh`, Claude inherits `high`, and Gemini requests `medium`.
+
+A bare model ref is shorthand for `{ "model": ref }`: use it for every entry that should inherit the tier's level, and the object form only where the level differs.
+
+When a model does not support the requested level, the router clamps it with pi-ai's own `clampThinkingLevel` — which searches **upwards first**, so a model that only offers `high` gets `high` rather than being silently dumbed down to `off`. When a fallback is used, `decision.isFallback` is set to `true` and shown in the status.
+
+`model` and `fallbacks` were replaced by `models` and are no longer read; a config that still uses them gets a warning naming the tier.
 
 Pi owns retries: when pi retries a failed request, `route()` sends it down the tier's chain instead of back to the failed model, and the failed slug is benched so later turns skip it while other candidates remain. Only when no other candidate can serve the request is the failed model tried again — as a last resort, ignoring its cooldown rather than failing the request. Retries are conditional on pi's retry settings — non-retryable failures such as quota/billing errors are not retried by pi, so the router instead benches the model when it sees the failed assistant message on the next request.
 
@@ -347,19 +403,23 @@ For details on merging order and validation, see [Config Merging Order](docs/ARC
 | `contextThresholdPercentOverrides` | `object`        | --           | Per-model compaction thresholds keyed by `"provider/model"`, overriding `defaultContextThresholdPercent` for those models.                                                                                                                                                                                                                                             |
 | `profiles`                         | `object`        | _(required)_ | Map of profile definitions.                                                                                                                                                                                                                                                                                                                                            |
 
-### Profile Definitions
-
 Each profile defines three **tiers** (`high`, `medium`, `low`). Each tier config:
 
-| Field       | Type            | Default      | Description                                                                                         |
-| ----------- | --------------- | ------------ | --------------------------------------------------------------------------------------------------- |
-| `model`     | `string`        | _(required)_ | Canonical model ref in `"provider/model"` format (e.g. `"openai/gpt-5.4-pro"`).                     |
-| `thinking`  | `ThinkingLevel` | --           | **Optional.** Reasoning/thinking level for this tier.                                               |
-| `fallbacks` | `string[]`      | --           | **Optional.** Ordered list of fallback model refs tried, in sequence, when the primary model fails. |
+| Field      | Type               | Default      | Description                                                                                         |
+| ---------- | ------------------ | ------------ | --------------------------------------------------------------------------------------------------- |
+| `thinking` | `ThinkingLevel`    | `medium`     | Default reasoning/thinking level for the tier, used by every model entry that does not set its own. |
+| `models`   | `TierModelEntry[]` | _(required)_ | Ordered candidates (objects or bare refs): the first serves the tier, the rest are fallbacks.       |
+
+Each entry in `models`:
+
+| Field      | Type            | Default | Description                                                                                   |
+| ---------- | --------------- | ------- | --------------------------------------------------------------------------------------------- |
+| `model`    | `string`        | --      | **Required.** Canonical model ref in `"provider/model"` format (e.g. `"openai/gpt-5.4-pro"`). |
+| `thinking` | `ThinkingLevel` | --      | **Optional.** Overrides the tier's `thinking` for this model only.                            |
 
 **Valid thinking levels** (from least to most reasoning): `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`
 
-The router owns the thinking level: the classifier picks the tier, the tier's `thinking` value is used for the request, and the router mirrors it into pi so the footer and picker show the level that was actually sent. Changing the level with `shift+tab` or `/thinking` does not affect routed requests — change the tier's `thinking` config instead.
+The router owns the thinking level: the classifier picks the tier, the chain picks the model, and that model's `thinking` (or the tier default) is used for the request. The router mirrors it into pi so the footer and picker show the level that was actually sent. Changing the level with `shift+tab` or `/thinking` does not affect routed requests — change the config instead.
 
 ## Activating the Router
 

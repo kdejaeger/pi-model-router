@@ -18,6 +18,13 @@ extension changelog links (only its own), so a relative link resolves to nothing
 
 ### Changed
 
+- **Breaking:** a tier lists its candidates in a `models` array instead of `model` +
+  `fallbacks`. The first entry serves the tier, the rest are fallbacks. `model` and
+  `fallbacks` are no longer read; a config that still uses them warns with the tier name,
+  and a tier left without a `models` array is disabled.
+- Each model entry accepts its own `thinking`, so a fallback can think at a different level
+  than the primary. The tier's `thinking` remains the default for entries that omit it. An
+  entry may be a bare `"provider/model"` string, shorthand for an entry without `thinking`.
 - Requires pi `^1.5.2` (peer dependency); older pi versions are no longer supported.
 
 ### Fixed

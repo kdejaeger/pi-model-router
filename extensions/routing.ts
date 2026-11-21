@@ -7,6 +7,8 @@ import {
   parseCanonicalModelRef,
   resolveModelFromRef,
   resolveOpenCodeAttrHeaders,
+  resolveTierThinking,
+  tierModelRef,
 } from './config';
 import { isModelSuspended, isRateLimitError, suspendModel } from './failover';
 
@@ -101,18 +103,20 @@ export const buildRoutingDecision = (
   reasoning: string,
   lastClassifierRunToolCount?: number,
 ): RoutingDecision => {
-  const routedTierConf = profile[tier]!;
+  const tierConfig = profile[tier]!;
+  const primary = tierConfig.models[0]!;
+  const primaryRef = tierModelRef(primary);
 
-  const { provider, modelId } = parseCanonicalModelRef(routedTierConf.model);
+  const { provider, modelId } = parseCanonicalModelRef(primaryRef);
 
   return {
     profile: profileName,
     tier,
     targetProvider: provider,
     targetModelId: modelId,
-    targetLabel: routedTierConf.model,
+    targetLabel: primaryRef,
     reasoning,
-    thinking: routedTierConf.thinking ?? 'medium',
+    thinking: resolveTierThinking(tierConfig, primaryRef, 'medium'),
     timestamp: Date.now(),
     lastClassifierRunToolCount,
   };
