@@ -39,7 +39,8 @@ The router walks the candidate chain of the chosen tier (primary, then `fallback
 1. **Images**: models whose `input` lacks `image` when the recent context contains one.
 2. **Cooldowns**: slugs benched by `failover.ts` (rate limit, transient, auth failures).
 3. **Credentials**: models whose provider has no configured auth (`modelRegistry.hasConfiguredAuth`).
-4. **Failed model**: on retry, the model carried by `request.failed` (or the last failed assistant message).
+4. **Failed model**: the model carried by `request.failed`, or else by the last failed assistant message. Skipped even when its failure was never benched, which keeps an unclassified error from costing a request every turn.
+5. **Rotation**: within the decided tier, the last-used model (`lastDecision.targetLabel`) leads and the rest keep configured order, so a working fallback stays in use until the tier changes.
 
 If no candidate complies, a benched or just-failed model is used as a last resort instead of failing the request.
 

@@ -28,10 +28,21 @@ import { parseCanonicalModelRef, profileNames, resolveModelFromRef, ROUTER_TIERS
 import { buildRoutingDecision, countToolResultsSinceLastUserPrompt, runClassifier, shouldRunClassifier } from './routing';
 import { ROUTER_PROVIDER, sanitizeRouterState } from './state';
 import { formatDecision, formatDuration } from './ui';
-import { isModelSuspended, suspendModel } from './failover';
+import { classifyFailure, isModelSuspended, suspendModel } from './failover';
 
-const getTierChain = (tierConfig: RoutedTierConfig | undefined): string[] =>
-  tierConfig ? [...new Set([tierConfig.model, ...(tierConfig.fallbacks ?? [])])] : [];
+/**
+ * The tier's candidate refs, primary first. `lastUsed` — the model that served this tier
+ * last turn — is rotated to the front, the rest keeping configured order, so a fallback
+ * that works is not dropped back to the primary that made it necessary. A ref the tier no
+ * longer lists is ignored: the configuration stays the source of truth for which models a
+ * tier may use.
+ */
+const getTierChain = (tierConfig: RoutedTierConfig | undefined, lastUsed?: string): string[] => {
+  const chain = tierConfig ? [...new Set([tierConfig.model, ...(tierConfig.fallbacks ?? [])])] : [];
+  const position = lastUsed ? chain.indexOf(lastUsed) : -1;
+  if (position <= 0) return chain;
+  return [...chain.slice(position), ...chain.slice(0, position)];
+};
 
 const hasRecentImage = (context: Context): boolean => {
   // Only check the last 6 messages (typically covers the last 3 full turns) to detect
@@ -220,10 +231,22 @@ export const routeRouterRequest = async (
   // Start at the decided tier, then escalate upwards when it has no usable model.
   const tiersToTry = [...ROUTER_TIERS.slice(0, ROUTER_TIERS.indexOf(decision.tier) + 1)].reverse();
   const failures: string[] = [];
+  // Only the decided tier was in use last turn, so only it has a model to keep in front.
+  const lastUsedRef = remembered?.tier === decision.tier ? remembered.targetLabel : undefined;
+
+  // Skip the most recent failure while another candidate can serve the request, even when the
+  // cooldown rules left it unbenched. A context overflow is exempt: it says nothing about the
+  // model, since pi compacts and retries instead of switching.
+  let skipFailedRef: string | undefined;
+  if (failedOnRetry) {
+    skipFailedRef = failedOnRetry.ref;
+  } else if (failedModel && classifyFailure(failedModel.message) !== 'context-overflow') {
+    skipFailedRef = failedModel.ref;
+  }
 
   /** The resolved model, or why this candidate cannot serve the request. */
   const inspectCandidate = (modelRef: string, respectCooldowns: boolean): { model: Model<Api> } | { rejection: string } => {
-    if (respectCooldowns && modelRef === failedOnRetry?.ref) return { rejection: 'failed on this request' };
+    if (respectCooldowns && modelRef === skipFailedRef) return { rejection: 'failed most recently' };
     const model = resolve(modelRef);
     if (!model) return { rejection: 'not found' };
     if (respectCooldowns && isModelSuspended(state.modelCooldowns, modelRef)) {
@@ -236,7 +259,8 @@ export const routeRouterRequest = async (
 
   const selectCandidate = (respectCooldowns: boolean): { model: Model<Api>; modelRef: string; tier: RouterTier } | undefined => {
     for (const tier of tiersToTry) {
-      for (const modelRef of getTierChain(profile[tier])) {
+      const chain = getTierChain(profile[tier], tier === decision.tier ? lastUsedRef : undefined);
+      for (const modelRef of chain) {
         const inspection = inspectCandidate(modelRef, respectCooldowns);
         if ('rejection' in inspection) {
           failures.push(`${modelRef} ${inspection.rejection}`);

@@ -33,7 +33,7 @@ session_start / session_tree / model_select / turn_start / agent_settled (index.
             ├─→ direct request (compaction summary, extension call)
             │     └─ reuse the remembered tier, never classify, never mutate persisted state
             ├─→ Google lock → preserve exact model for tool continuation
-            ├─→ retry → keep the remembered tier and skip/bench the failed model
+            ├─→ retry → keep the remembered tier, skip/bench the failed model
             ├─→ routing.ts
             ├─→ Classifier gating (only when classifierModels is configured):
             │     ├─ New user message? → run classifier (final say)
@@ -42,7 +42,8 @@ session_start / session_tree / model_select / turn_start / agent_settled (index.
             │     ├─ Tool count crosses a classifierInterval bucket? → run
             │     └─ Otherwise → reuse the previous decision
             │
-            ├─→ Image filter, model-slug cooldown check, credential check
+            ├─→ Rotate the decided tier's chain so its last-used model leads, then apply the
+            │   image, model-slug cooldown and credential filters
             ├─→ Thinking level resolved from the tier, clamped to the target, mirrored into pi
             ├─→ Return { model, thinkingLevel, state }
             │
@@ -98,12 +99,12 @@ Pi stores the state a virtual model returns from `route()` as a `pi.virtual-mode
 
 ### Persisted Fields
 
-| Field                 | Type                         | Description                                |
-| --------------------- | ---------------------------- | ------------------------------------------ |
-| `pinByProfile`        | `Record<string, RouterTier>` | Manual tier pins per profile               |
-| `lastDecision`        | `RoutingDecision`            | Most recent routing decision               |
-| `debugEnabled`        | `boolean`                    | Debug mode state                           |
-| `lastNonRouterModel`  | `string`                     | Last model used before switching to router |
+| Field                | Type                         | Description                                |
+| -------------------- | ---------------------------- | ------------------------------------------ |
+| `pinByProfile`       | `Record<string, RouterTier>` | Manual tier pins per profile               |
+| `lastDecision`       | `RoutingDecision`            | Most recent routing decision               |
+| `debugEnabled`       | `boolean`                    | Debug mode state                           |
+| `lastNonRouterModel` | `string`                     | Last model used before switching to router |
 
 > **Branch safety**: state is stored per branch, so switching branches restores the pins and decision that were active on that branch. `session_tree` re-reads the branch state for the same reason.
 >

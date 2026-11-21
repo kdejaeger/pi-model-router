@@ -78,45 +78,45 @@ const toolResultMessage = (): Message => ({
   timestamp: 2,
 });
 
-const assistantError = (provider: string, id: string, errorMessage?: string, timestamp = 3): Message => ({
+/** Shared zero-usage block: these fixtures test routing, not accounting. */
+const zeroUsage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const assistantError = (
+  provider: string,
+  id: string,
+  errorMessage?: string,
+  timestamp = 3,
+): Extract<Message, { role: 'assistant' }> => ({
   role: 'assistant',
   content: [],
   api: 'test-api',
   provider,
   model: id,
-  usage: {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  },
+  usage: zeroUsage,
   stopReason: 'error',
   ...(errorMessage ? { errorMessage } : {}),
   timestamp,
 });
 
-const assistantMessage = (errorMessage?: string): Extract<Message, { role: 'assistant' }> => ({
+const userMessage = (): Message => ({ role: 'user', content: 'hello', timestamp: 1 });
+
+const assistantOk = (provider: string, id: string, timestamp = 4): Extract<Message, { role: 'assistant' }> => ({
   role: 'assistant',
   content: [],
   api: 'test-api',
-  provider: 'a',
-  model: 'primary',
-  usage: {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  },
-  stopReason: 'error',
-  ...(errorMessage ? { errorMessage } : {}),
-  timestamp: 3,
+  provider,
+  model: id,
+  usage: zeroUsage,
+  stopReason: 'stop',
+  timestamp,
 });
-
-const userMessage = (): Message => ({ role: 'user', content: 'hello', timestamp: 1 });
 
 const imageMessage = (): Message => ({
   role: 'user',
@@ -237,7 +237,7 @@ test('a retry skips the model that just failed and benches it', async () => {
       failed: {
         model: makeModel('a', 'primary'),
         thinkingLevel: 'off',
-        message: assistantMessage('HTTP 500 internal server error'),
+        message: assistantError('a', 'primary', 'HTTP 500 internal server error'),
       },
     }),
     undefined,
@@ -258,7 +258,7 @@ test('a retry without an error message still skips the failed model', async () =
   const route = await routeRouterRequest(
     makeRequest({
       reason: 'retry',
-      failed: { model: makeModel('a', 'primary'), thinkingLevel: 'off', message: assistantMessage() },
+      failed: { model: makeModel('a', 'primary'), thinkingLevel: 'off', message: assistantError('a', 'primary') },
     }),
     undefined,
     state,
@@ -270,7 +270,7 @@ test('a retry without an error message still skips the failed model', async () =
   assert.equal(state.modelCooldowns.has('a/primary'), false);
 });
 
-test('a transcript failure is benched once and does not permanently exclude the model', async () => {
+test('a transcript error is benched once, not again once its cooldown expires', async () => {
   const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
   const messages = [userMessage(), assistantError('a', 'primary', 'HTTP 500 internal server error')];
   const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
@@ -279,12 +279,79 @@ test('a transcript failure is benched once and does not permanently exclude the 
   assert.equal(first.model.id, 'backup');
   assert.ok(state.modelCooldowns.get('a/primary'));
 
-  // Cooldown expires: the model is eligible again and is not re-benched by the same error.
+  // Cooldown expires: the stale error must not bench again, and the fallback keeps the lead.
   state.modelCooldowns.clear();
   const second = await routeRouterRequest(makeRequest({ messages, state: first.state }), undefined, state, noopActions);
 
-  assert.equal(second.model.id, 'primary');
+  assert.equal(second.model.id, 'backup');
   assert.equal(state.modelCooldowns.has('a/primary'), false);
+});
+
+test('a working fallback is kept on the next turn even when the primary was never benched', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  // An unrecognised error benches nothing, so only routing memory keeps us off the primary.
+  const messages = [userMessage(), assistantError('a', 'primary', 'unexpected upstream hiccup')];
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
+
+  const first = await routeRouterRequest(makeRequest({ messages }), undefined, state, noopActions);
+  assert.equal(first.model.id, 'backup');
+  assert.equal(state.modelCooldowns.has('a/primary'), false);
+
+  // The fallback answered, so the next turn sees no recent failure: only routing memory can
+  // keep it off the primary.
+  const next = await routeRouterRequest(
+    makeRequest({ messages: [...messages, assistantOk('b', 'backup'), userMessage()], state: first.state }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(next.model.id, 'backup');
+});
+
+test('a retry from a kept fallback advances to the next fallback, not the primary', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup'), makeModel('c', 'last')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup', 'c/last'] }), registry, {
+    lastDecision: makeDecision({ targetModelId: 'backup', targetLabel: 'b/backup' }),
+  });
+
+  const route = await routeRouterRequest(
+    makeRequest({
+      reason: 'retry',
+      failed: {
+        model: makeModel('b', 'backup'),
+        thinkingLevel: 'off',
+        message: assistantError('b', 'backup', 'unexpected upstream hiccup'),
+      },
+    }),
+    undefined,
+    state,
+    noopActions,
+  );
+
+  assert.equal(route.model.id, 'last');
+});
+
+test('a remembered model that its tier no longer lists does not lead the chain', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('c', 'removed')]);
+  const state = makeState(balancedConfig({ medium: 'a/primary' }), registry, {
+    // Still resolvable and credentialed, but absent from the tier's configured chain.
+    lastDecision: makeDecision({ targetModelId: 'removed', targetLabel: 'c/removed' }),
+  });
+
+  const route = await routeRouterRequest(makeRequest(), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'primary');
+});
+
+test('a context overflow does not move a non-retry request off the model', async () => {
+  const registry = makeRegistry([makeModel('a', 'primary'), makeModel('b', 'backup')]);
+  const messages = [userMessage(), assistantError('a', 'primary', 'prompt is too long: 250000 tokens')];
+  const state = makeState(balancedConfig({ medium: 'a/primary', fallbacks: ['b/backup'] }), registry);
+
+  const route = await routeRouterRequest(makeRequest({ messages }), undefined, state, noopActions);
+
+  assert.equal(route.model.id, 'primary');
 });
 
 test('a continuation keeps the remembered tier instead of reclassifying', async () => {
