@@ -218,7 +218,8 @@ low if the decision is trivial.
 
 Prefer the lowest tier that is clearly sufficient. When choosing between tiers,
 prioritize avoiding an inadequate reasoning level over preserving the previous
-tier.
+tier. Switching tiers might also swap the model, so the prompt cache already
+built for the current one would not be reused.
 
 ${previousTierLine}
 

@@ -14,10 +14,12 @@ therefore has to change the version and add a matching `## [x.y.z]` heading toge
 extension changelog links (only its own), so a relative link resolves to nothing.
 -->
 
-## [Unreleased]
+## [0.6.0] - 2026-11-21
 
 ### Changed
 
+- The classifier prompt notes that switching tiers might also swap the model, so the prompt
+  cache already built for the current one would not be reused.
 - **Breaking:** a tier lists its candidates in a `models` array instead of `model` +
   `fallbacks`. The first entry serves the tier, the rest are fallbacks. `model` and
   `fallbacks` are no longer read; a config that still uses them warns with the tier name,
