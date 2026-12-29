@@ -449,6 +449,27 @@ Show the current router status: enabled/disabled state, active profile and its p
 /router status
 ```
 
+### `/router why`
+
+Explain the last routed decision and show the tier ladder of the active profile: the model and thinking level that served last, each tier's primary model, the number of fallbacks, and the active pin with how to change it.
+
+```
+/router why
+```
+
+Sample output:
+
+```
+[10:32:15 AM] medium -> openai/gpt-5.4-nano (low) - Classifier: simple field rename with no behavioral changes.
+
+Tiers in router/cheap:
+  high    openai/gpt-5.4-pro (high)
+  medium  openai/gpt-5.4-nano (low) <- last
+  low     openai/gpt-5.4-nano (low)
+  Pin: none — the classifier picks the tier per turn based on the prompt.
+  Force a tier with /router pin <tier>; /router debug on logs every decision.
+```
+
 ### `/router profile [name]`
 
 Switch to a different router profile. This automatically enables the router if it was disabled.

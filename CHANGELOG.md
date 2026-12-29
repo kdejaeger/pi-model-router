@@ -14,6 +14,14 @@ therefore has to change the version and add a matching `## [x.y.z]` heading toge
 extension changelog links (only its own), so a relative link resolves to nothing.
 -->
 
+## [Unreleased]
+
+### Added
+
+- `/router why` explains the last routed decision — model, thinking level and the
+  classifier's reasoning — and prints the active profile's tier ladder with the tier that
+  served last marked, the active pin and how to change it.
+
 ## [0.6.0] - 2026-11-21
 
 ### Changed
