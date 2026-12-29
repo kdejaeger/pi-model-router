@@ -446,3 +446,22 @@ test('agent_settled does not compact after a failed turn', async (t) => {
 
   assert.equal(harness.settings.compactionCalls, 0);
 });
+
+test('/router why explains the last decision and the tier ladder', async (t) => {
+  const harness = setupExtension({
+    activeProfile: 'balanced',
+    state: { pinByProfile: { balanced: 'medium' }, lastDecision: decision() },
+  });
+  t.after(harness.cleanup);
+  await harness.emit('session_start');
+
+  await harness.commands.get('router')?.handler?.('why', harness.ctx);
+
+  const out = harness.notifications.at(-1)?.message ?? '';
+  assert.match(out, /medium -> a\/primary \(medium\) - Classifier: medium work/);
+  assert.match(out, /Tiers in router\/balanced:/);
+  assert.match(out, /high\s+ a\/large \(high\)/);
+  assert.match(out, /medium\s+ a\/primary \(medium\) <- last/);
+  assert.match(out, /low\s+ a\/small \(low\)/);
+  assert.match(out, /Pin: medium/);
+});

@@ -1,12 +1,21 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { AutocompleteItem } from '@earendil-works/pi-tui';
 import type { RouterCommandActions, RouterProviderState } from './types';
-import { profileNames, ROUTER_PIN_VALUES, resolveModelFromRef, isPinValue } from './config';
-import { formatPinSummary } from './ui';
+import {
+  profileNames,
+  ROUTER_PIN_VALUES,
+  ROUTER_TIERS,
+  resolveModelFromRef,
+  isPinValue,
+  tierModelRef,
+  resolveTierThinking,
+} from './config';
+import { formatPinSummary, formatDecision } from './ui';
 
 export const registerCommands = (pi: ExtensionAPI, state: RouterProviderState, actions: RouterCommandActions) => {
   const SUBCOMMAND_DETAILS = [
     { name: 'status', desc: 'Show current router status' },
+    { name: 'why', desc: 'Explain the last routed decision and show the tiers' },
     { name: 'profile', desc: 'Switch to a different router profile' },
     { name: 'pin', desc: 'Pin routing for a profile to a tier, or clear' },
     { name: 'disable', desc: 'Disable the router and restore last model' },
@@ -81,6 +90,43 @@ export const registerCommands = (pi: ExtensionAPI, state: RouterProviderState, a
     }
     ctx.ui.notify(lines.join('\n'), 'info');
     actions.updateStatus(ctx);
+  };
+
+  const handleWhy = async (args: string[], ctx: ExtensionContext) => {
+    if (args.length > 0) {
+      ctx.ui.notify('Usage: /router why (no arguments)', 'error');
+      return;
+    }
+    const profileName = getActiveProfileOrWarn(ctx);
+    if (!profileName) return;
+    const profile = state.currentConfig.profiles[profileName];
+
+    const lines: string[] = [];
+    if (state.lastDecision) {
+      lines.push(formatDecision(state.lastDecision));
+    } else {
+      lines.push('No routed request yet. Send a message, or run /router debug on to watch every decision.');
+    }
+
+    lines.push('', `Tiers in router/${profileName}:`);
+    for (const tier of ROUTER_TIERS) {
+      const tierConfig = profile?.[tier];
+      if (!tierConfig) continue;
+      const primaryRef = tierModelRef(tierConfig.models[0]!);
+      const thinking = resolveTierThinking(tierConfig, primaryRef, tier);
+      const fallbacks = tierConfig.models.length > 1 ? ` (+${tierConfig.models.length - 1} fallback)` : '';
+      const marker = state.lastDecision?.profile === profileName && state.lastDecision.tier === tier ? ' <- last' : '';
+      lines.push(`  ${tier.padEnd(7)} ${primaryRef} (${thinking})${fallbacks}${marker}`);
+    }
+
+    const pin = state.pinnedTierByProfile[profileName];
+    if (pin) {
+      lines.push(`Pin: ${pin} — routing is fixed to this tier until /router pin clear.`);
+    } else {
+      lines.push('Pin: none — the classifier picks the tier per turn based on the prompt.');
+      lines.push('Force a tier with /router pin <tier>; /router debug on logs every decision.');
+    }
+    ctx.ui.notify(lines.join('\n'), 'info');
   };
 
   const handleProfile = async (args: string[], ctx: ExtensionContext) => {
@@ -322,6 +368,9 @@ export const registerCommands = (pi: ExtensionAPI, state: RouterProviderState, a
         case 'status':
           await handleStatus(subArgs, ctx);
           break;
+        case 'why':
+          await handleWhy(subArgs, ctx);
+          break;
         case 'help':
           if (subArgs.length > 0) {
             ctx.ui.notify('Usage: /router help (no arguments)', 'error');
@@ -331,6 +380,7 @@ export const registerCommands = (pi: ExtensionAPI, state: RouterProviderState, a
             [
               'Router Subcommands:',
               '  status                      Show current status, profile, pin, and last decision.',
+              '  why                         Explain the last routed decision and show the tier ladder.',
               '  profile [name]              Switch to a profile (enables router if off). Lists available if no name.',
               '  pin [profile] <tier|clear>   Pin to a tier (high|medium|low) or clear the pin.',
               '  disable                     Disable the router and restore the last used non-router model.',
